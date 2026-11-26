@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
@@ -339,3 +340,39 @@ def test_summarize_single_model_std_is_zero() -> None:
         pd.DataFrame({"curvature_std": [0.0], "torsion_std": [0.0]}),
     )
     assert result.loc[0, "dmax"] == 0.0
+
+
+def test_summarize_keeps_undefined_residues_undefined() -> None:
+    # Melodia >= 0.1.9: curvature and torsion are NaN at the chain ends. Such a residue
+    # must not look rigid (dmax 0, SD 0); it stays NaN. A residue undefined in only some
+    # models is summarised over the defined ones.
+    nan = float("nan")
+    rows = []
+    for model, (c1, t1), (c2, t2) in [
+        (1, (nan, nan), (0.4, 0.1)),
+        (2, (nan, nan), (0.5, 0.2)),
+        (3, (nan, nan), (nan, nan)),
+    ]:
+        for order, curvature, torsion in [(1, c1, t1), (2, c2, t2)]:
+            rows.append(
+                {
+                    "model": model,
+                    "chain": "A",
+                    "order": order,
+                    "name": "ALA",
+                    "residue_label": f"ALA{order}",
+                    "curvature": curvature,
+                    "torsion": torsion,
+                }
+            )
+    df = pd.DataFrame(rows)
+
+    summary = GeometryService().summarize(df).set_index("order")
+
+    assert summary.loc[1, ["curvature_mean", "curvature_std", "torsion_std", "dmax"]].isna().all()
+    assert summary.loc[2, "curvature_mean"] == pytest.approx(0.45)
+    assert summary.loc[2, "dmax"] == pytest.approx(np.hypot(0.1, 0.1))
+
+    undefined = GeometryService.undefined_residues(df).set_index("order")
+    assert undefined["undefined_models"].to_dict() == {1: 3, 2: 1}
+    assert undefined["models"].to_dict() == {1: 3, 2: 3}

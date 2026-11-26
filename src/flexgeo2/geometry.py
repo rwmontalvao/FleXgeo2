@@ -217,7 +217,14 @@ class GeometryService:
             .reset_index()
             .sort_values(["chain", "order"])
         )
-        grouped = grouped.fillna({"curvature_std": 0.0, "torsion_std": 0.0})
+        # One defined value has no spread: SD 0. A residue whose values are all undefined
+        # (Melodia >= 0.1.9 at chain ends) keeps NaN statistics, so it is not mistaken for
+        # a rigid residue.
+        for column in ("curvature", "torsion"):
+            defined = grouped[f"{column}_mean"].notna()
+            grouped.loc[defined, f"{column}_std"] = grouped.loc[defined, f"{column}_std"].fillna(
+                0.0
+            )
 
         dmax_rows = []
         for (chain, order, name, residue_label), residue_df in df.groupby(
@@ -255,6 +262,25 @@ class GeometryService:
             on=["chain", "order", "name", "residue_label"],
             how="left",
         )
+
+    @staticmethod
+    def undefined_residues(raw_df):
+        """Residues with non-finite curvature or torsion in at least one model.
+
+        Melodia (>= 0.1.9) leaves both undefined at the first and last residue of each
+        chain. Returns one row per such residue with ``undefined_models`` and ``models``.
+        """
+        import numpy as np
+
+        undefined = ~np.isfinite(raw_df[["curvature", "torsion"]].to_numpy(dtype=float)).all(axis=1)
+        counts = (
+            raw_df.assign(undefined=undefined)
+            .groupby(["chain", "order", "residue_label"], dropna=False)
+            .agg(undefined_models=("undefined", "sum"), models=("model", "nunique"))
+            .reset_index()
+        )
+        counts = counts[counts["undefined_models"] > 0]
+        return counts.sort_values(["chain", "order"]).reset_index(drop=True)
 
     def build_model_summary(self, raw_df, residue_summary_df):
         merged = raw_df.merge(

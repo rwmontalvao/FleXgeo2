@@ -14,6 +14,7 @@ from pathlib import Path
 
 from flexgeo2.clustering import clustering_parameters
 from flexgeo2.config import MAX_CHAINS_PER_FIGURE, PLOT_FORMATS
+from flexgeo2.geometry import GeometryService
 from flexgeo2.models import AnalysisResult
 
 PACKAGES = ("FleXgeo2", "melodia-py", "biopython", "numpy", "pandas", "hdbscan", "matplotlib")
@@ -228,8 +229,10 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
             "model": "PDB MODEL number of the conformation.",
             "cluster": "Cluster label for this range; -1 means noise (no cluster).",
             "cluster_probability": "HDBSCAN membership strength (0 for noise).",
-            "pc1": "First principal component of the range's features (for plotting).",
-            "pc2": "Second principal component of the range's features (for plotting).",
+            "pc1": "First principal component of the range's features (for plotting; "
+            "empty for models with an undefined value).",
+            "pc2": "Second principal component of the range's features (for plotting; "
+            "empty for models with an undefined value).",
         },
     ),
     OutputFile(
@@ -239,7 +242,10 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
         {
             **_RANGE,
             "residues": "Number of residues in the range.",
-            "models": "Number of models clustered.",
+            "residues_used": "Residues in the range whose curvature and torsion are defined "
+            "(chain ends, where Melodia leaves them undefined, are left out).",
+            "models": "Number of models in the range (models with an undefined value are "
+            "labelled noise).",
             "n_clusters": "Number of clusters found (noise excluded).",
             "noise_fraction": "Fraction of models labelled as noise: outside the dense core "
             "of every cluster.",
@@ -443,8 +449,32 @@ def _analyses(result: AnalysisResult) -> list[str]:
     return lines
 
 
+def _undefined_summary(result: AnalysisResult, limit: int = 10) -> str | None:
+    """One sentence on residues with undefined curvature/torsion, or None if there are none."""
+    undefined = GeometryService.undefined_residues(result.raw_df)
+    if undefined.empty:
+        return None
+    shown = []
+    for _, row in undefined.head(limit).iterrows():
+        label = _residue(row)
+        if row["undefined_models"] < row["models"]:
+            label += f" ({int(row['undefined_models'])} of {int(row['models'])} models)"
+        shown.append(label)
+    more = f", and {len(undefined) - limit} more" if len(undefined) > limit else ""
+    return (
+        f"Curvature and torsion are undefined at {len(undefined)} "
+        f"residue{'s' if len(undefined) != 1 else ''}: {', '.join(shown)}{more}. "
+        "Melodia leaves them undefined at chain ends. Undefined values are left out of dmax, "
+        "the reference distances and the clustering."
+    )
+
+
 def _key_results(result: AnalysisResult, top: int = 5) -> list[str]:
-    lines = ["### Most flexible residues (highest dmax)", ""]
+    lines = []
+    undefined = _undefined_summary(result)
+    if undefined is not None:
+        lines += [f"> {undefined}", ""]
+    lines += ["### Most flexible residues (highest dmax)", ""]
     flexible = _most_flexible(result, top)
     lines += _table(
         ["Residue", "dmax"],
@@ -568,6 +598,14 @@ def render_terminal_summary(result: AnalysisResult, top: int = 3) -> str:
         return ", ".join(f"{_residue(row)} ({row[column]:.3f})" for _, row in frame.iterrows())
 
     lines.append(f"Most flexible residues (dmax): {residues(_most_flexible(result, top), 'dmax')}")
+    undefined = GeometryService.undefined_residues(result.raw_df)
+    if not undefined.empty:
+        shown = ", ".join(_residue(row) for _, row in undefined.head(6).iterrows())
+        more = ", ..." if len(undefined) > 6 else ""
+        lines.append(
+            f"Undefined curvature/torsion (left out): {len(undefined)} residue"
+            f"{'s' if len(undefined) != 1 else ''} ({shown}{more})"
+        )
     if result.distance_result is not None:
         furthest = _furthest_from_reference(result, top)
         lines.append(

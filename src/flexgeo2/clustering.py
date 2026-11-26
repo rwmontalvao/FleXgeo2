@@ -13,6 +13,11 @@ ASSIGNMENT_COLUMNS = ["chain", "model", "order", "name", "residue_label", "curva
 #   residues more often as the ensemble grows (3-8% of them at 300-1000 models).
 # - min_samples is 5. HDBSCAN's default (= min_cluster_size) smooths so much at 1000
 #   models that clear two-state ranges merge; 1 or 2 split single-state residues.
+#
+# Non-finite descriptors: Melodia (>= 0.1.9) leaves curvature and torsion undefined (NaN)
+# at the first and last residue of each chain. Models with a non-finite value are not
+# clustered and get the noise label (-1) with probability 0; a residue left with fewer
+# models than a cluster needs is all noise, as for any too-small ensemble.
 MIN_CLUSTER_FRACTION = 0.05
 MIN_CLUSTER_SIZE_FLOOR = 5
 DEFAULT_MIN_SAMPLES = 5
@@ -90,11 +95,13 @@ class ClusteringService:
         for (chain, order, name, residue_label), residue_df in raw_df.groupby(
             ["chain", "order", "name", "residue_label"], dropna=False
         ):
-            residue_points = residue_df[["curvature", "torsion"]].copy()
-            if len(residue_points) < max(2, min_cluster_size):
-                residue_result = residue_df[ASSIGNMENT_COLUMNS].copy()
-                residue_result["cluster"] = -1
-                residue_result["cluster_probability"] = 0.0
+            points = np.asarray(residue_df[["curvature", "torsion"]].to_numpy(), dtype=float)
+            finite = np.isfinite(points).all(axis=1)
+            residue_result = residue_df[ASSIGNMENT_COLUMNS].copy()
+            residue_result["cluster"] = -1
+            residue_result["cluster_probability"] = 0.0
+
+            if int(finite.sum()) < max(2, min_cluster_size):
                 cluster_frames.append(residue_result)
                 summary_rows.append(
                     {
@@ -114,15 +121,13 @@ class ClusteringService:
                 min_samples=min_samples,
                 allow_single_cluster=True,
             )
-            feature_matrix = np.array(residue_points.to_numpy(), dtype=float, order="C", copy=True)
+            feature_matrix = np.array(points[finite], dtype=float, order="C", copy=True)
             labels = clusterer.fit_predict(feature_matrix)
             probabilities = getattr(clusterer, "probabilities_", None)
 
-            residue_result = residue_df[ASSIGNMENT_COLUMNS].copy()
-            residue_result["cluster"] = labels
-            residue_result["cluster_probability"] = (
-                probabilities if probabilities is not None else 0.0
-            )
+            residue_result.loc[finite, "cluster"] = labels
+            if probabilities is not None:
+                residue_result.loc[finite, "cluster_probability"] = probabilities
             cluster_frames.append(residue_result)
 
             non_noise_clusters = sorted({int(label) for label in labels if int(label) >= 0})
@@ -181,46 +186,52 @@ class ClusteringService:
                         "after filtering. Make sure all residues in the range are present."
                     )
 
-                feature_table = (
-                    range_df.pivot_table(
-                        index="model",
-                        columns="order",
-                        values=["curvature", "torsion"],
-                        aggfunc="first",
-                    )
-                    .sort_index(axis=0)
-                    .sort_index(axis=1)
+                features = range_df.pivot(
+                    index="model", columns="order", values=["curvature", "torsion"]
                 )
-                if feature_table.isna().any().any():
+                features = features.sort_index(axis=0).sort_index(axis=1).astype(float)
+                # Residues undefined in every model (chain ends with Melodia >= 0.1.9) are
+                # left out of the range's features; models with any other undefined value
+                # are labelled noise and get no PCA coordinates.
+                finite_cells = np.isfinite(features.to_numpy())
+                defined_columns = finite_cells.any(axis=0)
+                features = features.loc[:, defined_columns]
+                used_orders = sorted({order for _, order in features.columns})
+                if not used_orders:
                     raise ValueError(
-                        f"Residue range {start_order}-{end_order} on chain '{chain}' contains "
-                        "missing curvature/torsion values for at least one conformation."
+                        f"Residue range {start_order}-{end_order} on chain '{chain}' has no "
+                        "residue with defined curvature and torsion."
                     )
+                finite_models = np.isfinite(features.to_numpy()).all(axis=1)
 
                 feature_matrix = np.array(
-                    feature_table.to_numpy(), dtype=float, order="C", copy=True
+                    features.to_numpy()[finite_models], dtype=float, order="C", copy=True
                 )
                 range_label = f"{start_order}-{end_order}"
-                if len(feature_table) < max(2, min_cluster_size):
-                    labels = [-1] * len(feature_table)
-                    probabilities = [0.0] * len(feature_table)
-                else:
+                n_models = len(features)
+                labels = np.full(n_models, -1)
+                probabilities = np.zeros(n_models)
+                if len(feature_matrix) >= max(2, min_cluster_size):
                     clusterer = hdbscan.HDBSCAN(
                         min_cluster_size=min_cluster_size,
                         min_samples=min_samples,
                         allow_single_cluster=True,
                     )
-                    labels = clusterer.fit_predict(feature_matrix)
-                    probabilities = getattr(clusterer, "probabilities_", [0.0] * len(feature_table))
+                    labels[finite_models] = clusterer.fit_predict(feature_matrix)
+                    fitted = getattr(clusterer, "probabilities_", None)
+                    if fitted is not None:
+                        probabilities[finite_models] = fitted
 
-                projection = self.compute_pca_projection(feature_matrix)
+                projection = np.full((n_models, 2), np.nan)
+                if len(feature_matrix):
+                    projection[finite_models] = self.compute_pca_projection(feature_matrix)
                 assignment_df = pd.DataFrame(
                     {
                         "chain": chain,
                         "range_start": start_order,
                         "range_end": end_order,
                         "range_label": range_label,
-                        "model": feature_table.index,
+                        "model": features.index,
                         "cluster": labels,
                         "cluster_probability": probabilities,
                         "pc1": projection[:, 0],
@@ -239,7 +250,8 @@ class ClusteringService:
                         "range_end": end_order,
                         "range_label": range_label,
                         "residues": len(expected_orders),
-                        "models": len(feature_table),
+                        "residues_used": len(used_orders),
+                        "models": n_models,
                         "n_clusters": len(non_noise_clusters),
                         "noise_fraction": float((assignment_df["cluster"] == -1).mean()),
                     }

@@ -74,8 +74,10 @@ def test_cli_reference_model_uses_pdb_model_numbering(
 
     assert exit_code == 0
     long_df = pd.read_csv(output_dir / "reference" / "distances.csv")
-    model_one = long_df[long_df["model"] == 1]
-    assert model_one["distance_to_reference"].tolist() == pytest.approx([0.0] * 10)
+    model_one = long_df[long_df["model"] == 1].sort_values("order")
+    # Melodia leaves curvature and torsion undefined at the chain ends (residues 1 and 10).
+    assert model_one["distance_to_reference"].iloc[[0, -1]].isna().all()
+    assert model_one["distance_to_reference"].iloc[1:-1].tolist() == pytest.approx([0.0] * 8)
     assert (long_df[long_df["model"] == 2]["distance_to_reference"] > 0).any()
 
     matrix = pd.read_csv(output_dir / "reference" / "matrices" / "A.csv", index_col=0)

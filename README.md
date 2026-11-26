@@ -273,6 +273,7 @@ first, and any other files in the folder are kept.
 - Residue positions are plotted using Melodia's `order` column, which is the author residue number from the PDB file.
 - Chains, reference models and residue ranges are validated before Melodia runs, so input mistakes fail fast with a one-line error.
 - `geometry/residues.csv` includes `dmax`. The trimmed extrema used to compute it (`curvature_dmax_min`, `curvature_dmax_max`, `torsion_dmax_min`, `torsion_dmax_max`) and the histogram bin widths are in `AnalysisResult.residue_summary_df` when using FleXgeo2 from Python (see notebook 06).
+- Melodia (0.1.9 and later) leaves curvature and torsion undefined (NaN) at the first and last residue of each chain. These residues get an undefined `dmax` and reference distance, are labelled noise when clustering, and are left out of residue-range features. README.md and the terminal summary list them.
 - `dmax` trims only sparse extreme histogram bins. The default threshold is `0.01`, meaning only extreme bins with less than 1% of a residue's observations are ignored.
 - The model summaries (`geometry/models.csv`, and `geometry/models_by_chain.csv` for multi-chain input) include the mean absolute deviation from the ensemble mean, which is useful as a first-pass conformational variability signal.
 - Distance matrices use rows for ensemble models and columns for residues, with each cell storing the Euclidean distance to the chosen reference in `(curvature, torsion)` space.

@@ -18,6 +18,22 @@ model numbers, so results and scripts written for it need updating: see
 
 ### Breaking changes
 
+- **Requires melodia-py 0.1.9 or later, and chain ends are now undefined.** Melodia 0.1.9
+  leaves curvature and torsion undefined (NaN) at the first and last residue of every
+  chain, where 0.1.7 copied the neighbouring residue's values. With 0.1.9, earlier
+  FleXgeo2 versions failed in HDBSCAN ("Found array with 0 sample(s)"). FleXgeo2 now:
+  - labels models with an undefined value as noise in per-residue clustering and clusters
+    the rest of the residue; a residue undefined in every model is all noise;
+  - leaves residues undefined in every model out of a range's features, and labels models
+    with any other undefined value in the range as noise, with empty `pc1`/`pc2`;
+    `range_clusters/ranges.csv` has a new `residues_used` column;
+  - keeps `dmax`, mean and SD undefined for a residue with no defined value, instead of
+    reporting SD 0, and leaves `distance_to_reference` undefined there;
+  - names the residues with undefined geometry in README.md and the terminal summary.
+
+  Chain-end residues therefore no longer appear in results as rigid, single-cluster
+  residues, and no longer couple to their neighbour through copied values.
+
 - **New HDBSCAN defaults for per-residue and range clustering**, so the same command
   gives different clusters:
   - a residue or range may form a single cluster (`allow_single_cluster`); before, a

@@ -398,3 +398,77 @@ def test_default_parameters_scale_with_the_number_of_models(
 
     expected = {"min_cluster_size": 10, "min_samples": 5, "allow_single_cluster": True}
     assert created == [expected] * 3  # two residues, one range
+
+
+# Melodia >= 0.1.9 leaves curvature and torsion undefined (NaN) at the chain ends; a
+# residue may also be undefined in only some models. Undefined models must become noise
+# without stopping the rest of the residue (or range) from being clustered.
+
+
+def _with_undefined(raw_df: pd.DataFrame, order: int, models) -> pd.DataFrame:
+    raw_df = raw_df.copy()
+    mask = (raw_df["order"] == order) & raw_df["model"].isin(models)
+    raw_df.loc[mask, ["curvature", "torsion"]] = np.nan
+    return raw_df
+
+
+def test_cluster_residues_labels_undefined_models_as_noise() -> None:
+    raw_df, expected_groups = _blob_frame({10: [(0.2, -0.5), (0.8, 0.5)], 11: [(0.4, 0.1)]})
+    all_models = sorted(raw_df["model"].unique())
+    raw_df = _with_undefined(raw_df, 11, all_models)  # a chain end: undefined everywhere
+    raw_df = _with_undefined(raw_df, 10, [1, 2, 21])  # undefined in a few models only
+
+    assignments, summary = ClusteringService().cluster_residues(raw_df, 5, None)
+
+    summary = summary.set_index("order")
+    assert summary.loc[11, "n_clusters"] == 0
+    assert summary.loc[11, "noise_fraction"] == 1.0
+
+    residue = assignments[assignments["order"] == 10].set_index("model")
+    undefined = residue.loc[[1, 2, 21]]
+    assert (undefined["cluster"] == -1).all()
+    assert (undefined["cluster_probability"] == 0.0).all()
+    defined = residue.drop(index=[1, 2, 21])
+    groups = defined.index.map(expected_groups).to_series(index=defined.index)
+    _assert_labels_match_groups(defined["cluster"], groups)
+    assert summary.loc[10, "n_clusters"] == 2
+
+
+def test_cluster_residue_ranges_skips_undefined_residues_and_models() -> None:
+    raw_df, expected_groups = _blob_frame(
+        {
+            9: [(0.5, 0.5)],
+            10: [(0.2, -0.5), (0.8, 0.5)],
+            11: [(0.4, 0.1), (0.4, 0.9)],
+        }
+    )
+    all_models = sorted(raw_df["model"].unique())
+    raw_df = _with_undefined(raw_df, 9, all_models)  # chain end inside the window
+    raw_df = _with_undefined(raw_df, 11, [3, 25])  # undefined in two models
+
+    assignments, summary = ClusteringService().cluster_residue_ranges(
+        raw_df=raw_df, range_texts=["9-11"], min_cluster_size=5, min_samples=None
+    )
+
+    row = summary.iloc[0]
+    assert row["residues"] == 3
+    assert row["residues_used"] == 2
+    assert row["models"] == len(all_models)
+    assert row["n_clusters"] == 2
+
+    assignments = assignments.set_index("model")
+    undefined = assignments.loc[[3, 25]]
+    assert (undefined["cluster"] == -1).all()
+    assert undefined[["pc1", "pc2"]].isna().all(axis=None)
+    defined = assignments.drop(index=[3, 25])
+    assert np.isfinite(defined[["pc1", "pc2"]].to_numpy()).all()
+    groups = defined.index.map(expected_groups).to_series(index=defined.index)
+    _assert_labels_match_groups(defined["cluster"], groups)
+
+
+def test_cluster_residue_ranges_rejects_a_window_with_no_defined_residue() -> None:
+    raw_df, _ = _blob_frame({1: [(0.5, 0.5)]})
+    raw_df = _with_undefined(raw_df, 1, raw_df["model"].unique())
+
+    with pytest.raises(ValueError, match="no residue with defined curvature and torsion"):
+        ClusteringService().cluster_residue_ranges(raw_df, ["1-1"], 5, None)

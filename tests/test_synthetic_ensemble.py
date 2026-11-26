@@ -101,10 +101,17 @@ class SwitchEnsemble:
 
     @property
     def distant_residues(self) -> tuple[int, ...]:
-        """Residues at least three positions before or four after the switch."""
-        return tuple(range(1, self.switch_residue - 2)) + tuple(
-            range(self.switch_residue + 4, self.n_residues + 1)
+        """Residues at least three positions before or four after the switch.
+
+        The chain ends are left out: Melodia leaves their curvature and torsion undefined.
+        """
+        return tuple(range(2, self.switch_residue - 2)) + tuple(
+            range(self.switch_residue + 4, self.n_residues)
         )
+
+    @property
+    def chain_ends(self) -> tuple[int, int]:
+        return 1, self.n_residues
 
 
 @pytest.fixture(scope="module", params=sorted(EXPECTED_CLUSTERS))
@@ -256,3 +263,24 @@ def test_range_pca_coordinates_are_finite(analysed) -> None:
     for window in ensemble.switch_windows + ensemble.far_windows:
         window_df = range_assignments(result, window)
         assert np.isfinite(window_df[["pc1", "pc2"]].to_numpy()).all(), window
+
+
+def test_chain_ends_are_undefined_and_left_out(analysed) -> None:
+    ensemble, result = analysed
+    ends = list(ensemble.chain_ends)
+    raw = result.raw_df.set_index("order")
+    assert raw.loc[ends, ["curvature", "torsion"]].isna().all(axis=None)
+    assert raw.drop(index=ends)[["curvature", "torsion"]].notna().all(axis=None)
+
+    summary = result.residue_summary_df.set_index("order")
+    assert summary.loc[ends, ["dmax", "curvature_std", "torsion_std"]].isna().all(axis=None)
+    assert summary.drop(index=ends)["dmax"].notna().all()
+
+    clusters = result.residue_clustering.summary_df.set_index("order")
+    assert (clusters.loc[ends, "n_clusters"] == 0).all()
+    assert (clusters.loc[ends, "noise_fraction"] == 1.0).all()
+
+    # Windows that include a chain end cluster on their defined residues only.
+    ranges = result.residue_range_clustering.summary_df.set_index("range_label")
+    whole_chain = f"1-{ensemble.n_residues}"
+    assert ranges.loc[whole_chain, "residues_used"] == ensemble.n_residues - 2

@@ -257,6 +257,7 @@ def test_terminal_summary_gives_headline_results_not_file_paths(capsys) -> None:
         "FleXgeo2 analysed mini_ensemble.pdb: 3 models, 1 chain (A), 10 residues.",
         "",
         f"Most flexible residues (dmax): {top_residues(residues, 'dmax')}",
+        "Undefined curvature/torsion (left out): 2 residues (A MET1, A GLY10)",
         f"Furthest from input model 1 (mean distance): {top_residues(distances, 'distance_mean')}",
         f"Per-residue clustering: {n_split} of 10 residues split into two or more clusters",
         f"Range clustering A 2-5: {range_row['n_clusters']} "
@@ -345,3 +346,9 @@ def test_vector_figures_keep_text_editable() -> None:
     assert b"/Type3" not in pdf
     svg = Path("svg/overview.svg").read_text()
     assert "<text" in svg  # text kept as text, not converted to paths
+
+
+def test_readme_names_the_residues_with_undefined_geometry() -> None:
+    assert main([str(MINI_ENSEMBLE), "--output-dir", "out"]) == 0
+    readme = Path("out", "README.md").read_text()
+    assert "Curvature and torsion are undefined at 2 residues: A MET1, A GLY10." in readme
