@@ -3,18 +3,25 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import warnings
 from pathlib import Path
 
 from flexgeo2.config import (
+    DEFAULT_FEATURES,
+    FEATURE_NAMES,
     PLOT_FORMATS,
+    SCALINGS,
+    TORSION_TRANSFORMS,
     AnalysisConfig,
     ClusteringConfig,
+    FeatureConfig,
     OutputConfig,
     ReferenceConfig,
 )
 from flexgeo2.outputs import OutputDirectoryNotEmptyError
 from flexgeo2.pipeline import FlexGeo2App
 from flexgeo2.report import render_terminal_summary
+from flexgeo2.validation import UnscaledFeaturesWarning, validate_features
 
 
 def fraction_in_unit_interval(value: str) -> float:
@@ -38,6 +45,21 @@ def int_at_least(minimum: int):
         return number
 
     return parse
+
+
+def positive_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number greater than 0.") from exc
+    if not math.isfinite(number) or number <= 0.0:
+        raise argparse.ArgumentTypeError("must be a number greater than 0.")
+    return number
+
+
+def feature_list(value: str) -> tuple[str, ...]:
+    """Comma-separated feature names; the names themselves are checked by validation."""
+    return tuple(name.strip() for name in value.split(",") if name.strip())
 
 
 def n_jobs_value(value: str) -> int:
@@ -103,6 +125,42 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Extreme histogram bins with less than this fraction of a residue's observations "
             "are ignored when computing dmax. Default: 0.01"
+        ),
+    )
+    parser.add_argument(
+        "--features",
+        type=feature_list,
+        default=DEFAULT_FEATURES,
+        metavar="NAMES",
+        help=(
+            "Comma-separated descriptors used for dmax, the distances to the reference and "
+            f"the clustering, from: {', '.join(FEATURE_NAMES)}. "
+            f"Default: {','.join(DEFAULT_FEATURES)} (the 2019 method)"
+        ),
+    )
+    parser.add_argument(
+        "--torsion-transform",
+        choices=TORSION_TRANSFORMS,
+        default="none",
+        help=(
+            "arctan replaces torsion by arctan(torsion / --torsion-scale), compressing the "
+            "spikes of nearly straight segments. Needs torsion among --features. Default: none"
+        ),
+    )
+    parser.add_argument(
+        "--torsion-scale",
+        type=positive_float,
+        default=1.0,
+        help="tau_0 in arctan(torsion / tau_0) for --torsion-transform arctan. Default: 1.0",
+    )
+    parser.add_argument(
+        "--scaling",
+        choices=SCALINGS,
+        default="none",
+        help=(
+            "Scale each feature before computing distances: zscore (mean, SD) or robust "
+            "(median, IQR / 1.349), fitted once per feature over all residues and models. "
+            "Recommended with more than two features. Default: none"
         ),
     )
     reference_group = parser.add_mutually_exclusive_group()
@@ -209,6 +267,13 @@ def build_config(args: argparse.Namespace) -> AnalysisConfig:
         overwrite=args.overwrite,
     )
 
+    features = FeatureConfig(
+        names=tuple(args.features),
+        torsion_transform=args.torsion_transform,
+        torsion_scale=args.torsion_scale,
+        scaling=args.scaling,
+    )
+
     return AnalysisConfig(
         pdb_file=args.pdb_file,
         chains=args.chains,
@@ -216,6 +281,7 @@ def build_config(args: argparse.Namespace) -> AnalysisConfig:
         max_models_in_plot=args.max_models_in_plot,
         hide_model_traces=args.hide_model_traces,
         dmax_outlier_fraction=args.dmax_outlier_fraction,
+        features=features,
         reference=reference,
         clustering=clustering,
         output=output,
@@ -246,7 +312,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parse_args(parser, argv)
     try:
-        result = FlexGeo2App().run(build_config(args))
+        config = build_config(args)
+        # Feature warnings are shown before the run starts, as one plain line.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UnscaledFeaturesWarning)
+            validate_features(config.features)
+        for warning in caught:
+            print(f"{parser.prog}: warning: {warning.message}", file=sys.stderr)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UnscaledFeaturesWarning)
+            result = FlexGeo2App().run(config)
     except OutputDirectoryNotEmptyError as exc:
         print(
             f"{parser.prog}: error: output folder {exc.output_dir} is not empty. "

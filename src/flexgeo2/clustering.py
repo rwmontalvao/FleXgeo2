@@ -1,8 +1,37 @@
 from __future__ import annotations
 
-# Per-residue cluster assignments keep the row keys and the clustered features; the
-# other descriptors are in geometry/descriptors.csv.
+from typing import TYPE_CHECKING
+
+from flexgeo2.config import DEFAULT_FEATURES, FeatureConfig
+from flexgeo2.geometry import statistics_features
+
+if TYPE_CHECKING:
+    from flexgeo2.features import FittedScaler
+
+# Per-residue cluster assignments keep the row keys and the raw curvature and torsion
+# (plus any other clustered feature); the other descriptors are in
+# geometry/descriptors.csv.
 ASSIGNMENT_COLUMNS = ["chain", "model", "order", "name", "residue_label", "curvature", "torsion"]
+
+
+def assignment_columns(features=DEFAULT_FEATURES) -> list[str]:
+    return ASSIGNMENT_COLUMNS[:5] + statistics_features(features)
+
+
+def _and_list(names) -> str:
+    names = list(names)
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _features_and_scaler(raw_df, features, scaler):
+    """The configured features, and the transformed and scaled feature matrix."""
+    from flexgeo2.features import feature_matrix, fit_scaler
+
+    features = features if features is not None else FeatureConfig()
+    if scaler is None:
+        scaler = fit_scaler(raw_df, features)
+    return features, feature_matrix(raw_df, features, scaler)
+
 
 # HDBSCAN defaults, chosen on synthetic ensembles with known states (20-1000 models, 5 and
 # 10 degree dihedral noise) and checked on 2LJ5:
@@ -14,8 +43,12 @@ ASSIGNMENT_COLUMNS = ["chain", "model", "order", "name", "residue_label", "curva
 # - min_samples is 5. HDBSCAN's default (= min_cluster_size) smooths so much at 1000
 #   models that clear two-state ranges merge; 1 or 2 split single-state residues.
 #
+# Features: clustering uses the transformed and scaled features of flexgeo2.features
+# (raw curvature and torsion by default, the 2019 method).
+#
 # Non-finite descriptors: Melodia (>= 0.1.9) leaves curvature and torsion undefined (NaN)
-# at the first and last residue of each chain. Models with a non-finite value are not
+# at the first and last residue of each chain, and writhing at the first and last two.
+# Models with a non-finite value of any feature are not
 # clustered and get the noise label (-1) with probability 0; a residue left with fewer
 # models than a cluster needs is all noise, as for any too-small ensemble.
 MIN_CLUSTER_FRACTION = 0.05
@@ -63,7 +96,7 @@ class ClusteringService:
         import numpy as np
 
         if not np.isfinite(matrix).all():
-            raise ValueError("PCA projection requires finite curvature/torsion values.")
+            raise ValueError("PCA projection requires finite feature values.")
 
         centered = matrix - matrix.mean(axis=0, keepdims=True)
         if centered.shape[0] < 2:
@@ -81,10 +114,22 @@ class ClusteringService:
             raise ValueError("PCA projection produced non-finite coordinates.")
         return projection
 
-    def cluster_residues(self, raw_df, min_cluster_size: int | None, min_samples: int | None):
+    def cluster_residues(
+        self,
+        raw_df,
+        min_cluster_size: int | None,
+        min_samples: int | None,
+        features: FeatureConfig | None = None,
+        scaler: FittedScaler | None = None,
+    ):
+        """HDBSCAN on each residue's points in feature space, one point per model."""
         import hdbscan
         import numpy as np
         import pandas as pd
+
+        features, scaled = _features_and_scaler(raw_df, features, scaler)
+        names = list(features.names)
+        kept_columns = assignment_columns(names)
 
         min_cluster_size, min_samples = clustering_parameters(
             min_cluster_size, min_samples, raw_df["model"].nunique()
@@ -95,9 +140,9 @@ class ClusteringService:
         for (chain, order, name, residue_label), residue_df in raw_df.groupby(
             ["chain", "order", "name", "residue_label"], dropna=False
         ):
-            points = np.asarray(residue_df[["curvature", "torsion"]].to_numpy(), dtype=float)
+            points = np.asarray(scaled.loc[residue_df.index, names].to_numpy(), dtype=float)
             finite = np.isfinite(points).all(axis=1)
-            residue_result = residue_df[ASSIGNMENT_COLUMNS].copy()
+            residue_result = residue_df[kept_columns].copy()
             residue_result["cluster"] = -1
             residue_result["cluster_probability"] = 0.0
 
@@ -158,10 +203,17 @@ class ClusteringService:
         range_texts: list[str],
         min_cluster_size: int | None,
         min_samples: int | None,
+        features: FeatureConfig | None = None,
+        scaler: FittedScaler | None = None,
     ):
+        """HDBSCAN on models, each described by every feature of every residue in a range."""
         import hdbscan
         import numpy as np
         import pandas as pd
+
+        features, scaled = _features_and_scaler(raw_df, features, scaler)
+        names = list(features.names)
+        scaled_df = raw_df[["chain", "model", "order"]].join(scaled)
 
         min_cluster_size, min_samples = clustering_parameters(
             min_cluster_size, min_samples, raw_df["model"].nunique()
@@ -170,7 +222,7 @@ class ClusteringService:
         summary_rows = []
         parsed_ranges = [self.parse_residue_range(range_text) for range_text in range_texts]
 
-        for chain, chain_df in raw_df.groupby("chain", dropna=False):
+        for chain, chain_df in scaled_df.groupby("chain", dropna=False):
             for start_order, end_order in parsed_ranges:
                 range_df = chain_df[
                     (chain_df["order"] >= start_order) & (chain_df["order"] <= end_order)
@@ -186,29 +238,27 @@ class ClusteringService:
                         "after filtering. Make sure all residues in the range are present."
                     )
 
-                features = range_df.pivot(
-                    index="model", columns="order", values=["curvature", "torsion"]
-                )
-                features = features.sort_index(axis=0).sort_index(axis=1).astype(float)
-                # Residues undefined in every model (chain ends with Melodia >= 0.1.9) are
-                # left out of the range's features; models with any other undefined value
-                # are labelled noise and get no PCA coordinates.
-                finite_cells = np.isfinite(features.to_numpy())
+                range_features = range_df.pivot(index="model", columns="order", values=names)
+                range_features = range_features.sort_index(axis=0).sort_index(axis=1).astype(float)
+                # Features undefined in every model at a residue (chain ends with Melodia
+                # >= 0.1.9) are left out of the range's features; models with any other
+                # undefined value are labelled noise and get no PCA coordinates.
+                finite_cells = np.isfinite(range_features.to_numpy())
                 defined_columns = finite_cells.any(axis=0)
-                features = features.loc[:, defined_columns]
-                used_orders = sorted({order for _, order in features.columns})
+                range_features = range_features.loc[:, defined_columns]
+                used_orders = sorted({order for _, order in range_features.columns})
                 if not used_orders:
                     raise ValueError(
                         f"Residue range {start_order}-{end_order} on chain '{chain}' has no "
-                        "residue with defined curvature and torsion."
+                        f"residue with defined {_and_list(names)}."
                     )
-                finite_models = np.isfinite(features.to_numpy()).all(axis=1)
+                finite_models = np.isfinite(range_features.to_numpy()).all(axis=1)
 
                 feature_matrix = np.array(
-                    features.to_numpy()[finite_models], dtype=float, order="C", copy=True
+                    range_features.to_numpy()[finite_models], dtype=float, order="C", copy=True
                 )
                 range_label = f"{start_order}-{end_order}"
-                n_models = len(features)
+                n_models = len(range_features)
                 labels = np.full(n_models, -1)
                 probabilities = np.zeros(n_models)
                 if len(feature_matrix) >= max(2, min_cluster_size):
@@ -231,7 +281,7 @@ class ClusteringService:
                         "range_start": start_order,
                         "range_end": end_order,
                         "range_label": range_label,
-                        "model": features.index,
+                        "model": range_features.index,
                         "cluster": labels,
                         "cluster_probability": probabilities,
                         "pc1": projection[:, 0],

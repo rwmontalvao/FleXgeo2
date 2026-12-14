@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from flexgeo2.cli.main import build_config, build_parser, main, parse_args
+from flexgeo2.config import FeatureConfig
 from flexgeo2.geometry import GeometryService
 
 
@@ -211,3 +212,105 @@ def test_main_refuses_to_reuse_output_dir_without_overwrite(
 
     assert main([str(mini_ensemble_pdb), "--output-dir", str(output_dir), "--overwrite"]) == 0
     assert (output_dir / "run.json").read_text() != first_run
+
+
+def test_feature_options_map_to_the_feature_config() -> None:
+    args = build_parser().parse_args(
+        [
+            "ensemble.pdb",
+            "--features",
+            "curvature, torsion,writhing",
+            "--torsion-transform",
+            "arctan",
+            "--torsion-scale",
+            "0.25",
+            "--scaling",
+            "robust",
+        ]
+    )
+
+    features = build_config(args).features
+
+    assert features == FeatureConfig(
+        names=("curvature", "torsion", "writhing"),
+        torsion_transform="arctan",
+        torsion_scale=0.25,
+        scaling="robust",
+    )
+
+
+def test_feature_options_default_to_the_2019_method() -> None:
+    features = build_config(build_parser().parse_args(["ensemble.pdb"])).features
+
+    assert features == FeatureConfig()
+    assert features.is_default
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--torsion-scale", "0"],
+        ["--torsion-scale", "-1"],
+        ["--torsion-scale", "nan"],
+        ["--torsion-scale", "wide"],
+        ["--torsion-transform", "log"],
+        ["--scaling", "minmax"],
+    ],
+)
+def test_parser_rejects_invalid_feature_options(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["ensemble.pdb", *arguments])
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--features", "curvature,phi"], "'phi' cannot be used as a feature"),
+        (["--features", "curvature,curvature"], "more than once: curvature"),
+        (["--features", ","], "at least one feature"),
+        (
+            ["--features", "curvature,writhing", "--torsion-transform", "arctan"],
+            "needs torsion among the features",
+        ),
+    ],
+)
+def test_main_rejects_bad_features_before_running_melodia(
+    monkeypatch: pytest.MonkeyPatch,
+    mini_ensemble_pdb: Path,
+    tmp_path: Path,
+    capsys,
+    arguments: list[str],
+    message: str,
+) -> None:
+    def fail_compute_geometry(*args, **kwargs):
+        raise AssertionError("Melodia should not run when the input is invalid.")
+
+    monkeypatch.setattr(GeometryService, "compute_geometry", fail_compute_geometry)
+
+    exit_code = main([str(mini_ensemble_pdb), "--output-dir", str(tmp_path / "out"), *arguments])
+
+    err = capsys.readouterr().err
+    assert exit_code == 1
+    assert err.startswith("flexgeo2: error:")
+    assert message in err
+    assert not (tmp_path / "out").exists()
+
+
+def test_main_warns_once_about_unscaled_features(
+    mini_ensemble_pdb: Path, tmp_path: Path, capsys
+) -> None:
+    exit_code = main(
+        [
+            str(mini_ensemble_pdb),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--features",
+            "curvature,torsion,writhing",
+        ]
+    )
+
+    err = capsys.readouterr().err
+    assert exit_code == 0
+    assert err.count("warning") == 1
+    assert err.startswith("flexgeo2: warning: 3 features (curvature, torsion, writhing) are ")
+    assert "--scaling zscore" in err

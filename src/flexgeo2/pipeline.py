@@ -5,6 +5,7 @@ from pathlib import Path
 from flexgeo2.clustering import ClusteringService
 from flexgeo2.config import AnalysisConfig
 from flexgeo2.distances import DistanceService
+from flexgeo2.features import FittedScaler, fit_scaler
 from flexgeo2.geometry import GeometryService
 from flexgeo2.models import (
     AnalysisResult,
@@ -57,17 +58,22 @@ class FlexGeo2App:
         raw_df = self.geometry.compute_geometry(structure, n_jobs=config.n_jobs)
         raw_df = self.geometry.filter_chains(raw_df, config.chains)
         raw_df = self.geometry.normalize(raw_df)
+        # Fitted once, on the ensemble, and used unchanged by dmax, the reference
+        # distances and the clustering.
+        scaler = fit_scaler(raw_df, config.features)
         residue_summary_df = self.geometry.summarize(
             raw_df,
             dmax_outlier_fraction=config.dmax_outlier_fraction,
+            features=config.features,
+            scaler=scaler,
         )
         model_summary_df, overall_model_summary_df = self.geometry.build_model_summary(
             raw_df, residue_summary_df
         )
 
-        distance_result = self._build_distance_result(config, raw_df, reference_structure)
-        residue_clustering = self._build_residue_clustering(config, raw_df)
-        residue_range_clustering = self._build_residue_range_clustering(config, raw_df)
+        distance_result = self._build_distance_result(config, raw_df, reference_structure, scaler)
+        residue_clustering = self._build_residue_clustering(config, raw_df, scaler)
+        residue_range_clustering = self._build_residue_range_clustering(config, raw_df, scaler)
 
         result = AnalysisResult(
             pdb_file=pdb_file,
@@ -79,6 +85,7 @@ class FlexGeo2App:
             residue_clustering=residue_clustering,
             residue_range_clustering=residue_range_clustering,
             config=config,
+            scaler=scaler,
         )
 
         writer = self.output_writer_cls(config.output)
@@ -89,7 +96,9 @@ class FlexGeo2App:
         )
         return result
 
-    def _build_distance_result(self, config: AnalysisConfig, raw_df, reference_structure):
+    def _build_distance_result(
+        self, config: AnalysisConfig, raw_df, reference_structure, scaler: FittedScaler
+    ):
         if config.reference is None:
             return None
 
@@ -114,6 +123,8 @@ class FlexGeo2App:
             raw_df=raw_df,
             reference_df=reference_rows,
             reference_label=reference_label,
+            features=config.features,
+            scaler=scaler,
         )
         return DistanceResult(
             long_df=distance_long_df,
@@ -121,17 +132,19 @@ class FlexGeo2App:
             reference_label=reference_label,
         )
 
-    def _build_residue_clustering(self, config: AnalysisConfig, raw_df):
+    def _build_residue_clustering(self, config: AnalysisConfig, raw_df, scaler: FittedScaler):
         if not config.clustering.cluster_residues:
             return None
         assignments_df, summary_df = self.clustering.cluster_residues(
             raw_df=raw_df,
             min_cluster_size=config.clustering.min_cluster_size,
             min_samples=config.clustering.min_samples,
+            features=config.features,
+            scaler=scaler,
         )
         return ResidueClusteringResult(assignments_df=assignments_df, summary_df=summary_df)
 
-    def _build_residue_range_clustering(self, config: AnalysisConfig, raw_df):
+    def _build_residue_range_clustering(self, config: AnalysisConfig, raw_df, scaler: FittedScaler):
         if not config.clustering.cluster_residue_ranges:
             return None
         assignments_df, summary_df = self.clustering.cluster_residue_ranges(
@@ -139,6 +152,8 @@ class FlexGeo2App:
             range_texts=config.clustering.cluster_residue_ranges,
             min_cluster_size=config.clustering.min_cluster_size,
             min_samples=config.clustering.min_samples,
+            features=config.features,
+            scaler=scaler,
         )
         return ResidueRangeClusteringResult(
             assignments_df=assignments_df,

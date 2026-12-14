@@ -6,7 +6,14 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from flexgeo2.config import AnalysisConfig, ClusteringConfig, OutputConfig, ReferenceConfig
+from flexgeo2.config import (
+    AnalysisConfig,
+    ClusteringConfig,
+    FeatureConfig,
+    OutputConfig,
+    ReferenceConfig,
+)
+from flexgeo2.features import fit_scaler
 from flexgeo2.geometry import StructureInfo
 from flexgeo2.models import OutputArtifacts
 from flexgeo2.pipeline import FlexGeo2App
@@ -46,8 +53,11 @@ class FakeGeometryService:
         self,
         df: pd.DataFrame,
         dmax_outlier_fraction: float = 0.01,
+        features=None,
+        scaler=None,
     ) -> pd.DataFrame:
         self.calls.append(f"summarize:{dmax_outlier_fraction}")
+        self.features, self.scaler = features, scaler
         return pd.DataFrame(
             [
                 {
@@ -123,9 +133,15 @@ class FakeDistanceService:
         return df[df["model"] == model_id].copy(), str(model_id)
 
     def compute(
-        self, raw_df: pd.DataFrame, reference_df: pd.DataFrame, reference_label: str
+        self,
+        raw_df: pd.DataFrame,
+        reference_df: pd.DataFrame,
+        reference_label: str,
+        features=None,
+        scaler=None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         self.calls.append(f"compute:{reference_label}")
+        self.features, self.scaler = features, scaler
         long_df = raw_df.copy()
         long_df["reference_curvature"] = reference_df["curvature"].iloc[0]
         long_df["reference_torsion"] = reference_df["torsion"].iloc[0]
@@ -139,9 +155,15 @@ class FakeClusteringService:
         self.calls: list[tuple] = []
 
     def cluster_residues(
-        self, raw_df: pd.DataFrame, min_cluster_size: int, min_samples: int | None
+        self,
+        raw_df: pd.DataFrame,
+        min_cluster_size: int,
+        min_samples: int | None,
+        features=None,
+        scaler=None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         self.calls.append(("cluster_residues", raw_df, min_cluster_size, min_samples))
+        self.scalers = [*getattr(self, "scalers", []), (features, scaler)]
         return (
             pd.DataFrame({"source": ["residue_assignments"]}),
             pd.DataFrame({"source": ["residue_summary"]}),
@@ -153,10 +175,13 @@ class FakeClusteringService:
         range_texts: list[str],
         min_cluster_size: int,
         min_samples: int | None,
+        features=None,
+        scaler=None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         self.calls.append(
             ("cluster_residue_ranges", raw_df, range_texts, min_cluster_size, min_samples)
         )
+        self.scalers = [*getattr(self, "scalers", []), (features, scaler)]
         return (
             pd.DataFrame({"source": ["range_assignments"]}),
             pd.DataFrame({"source": ["range_summary"]}),
@@ -371,6 +396,33 @@ def test_app_run_wires_both_clustering_modes(
         "range_assignments"
     ]
     assert result.residue_range_clustering.summary_df["source"].tolist() == ["range_summary"]
+
+
+def test_app_run_fits_one_scaler_on_the_ensemble_for_every_analysis(
+    app: FlexGeo2App,
+    geometry: FakeGeometryService,
+    distances: FakeDistanceService,
+    clustering: FakeClusteringService,
+    pdb_file: Path,
+) -> None:
+    features = FeatureConfig(scaling="zscore")
+    config = AnalysisConfig(
+        pdb_file=pdb_file,
+        chains=["A"],
+        features=features,
+        reference=ReferenceConfig(model_id="1"),
+        clustering=ClusteringConfig(cluster_residues=True, cluster_residue_ranges=["1-2"]),
+        output=OutputConfig(),
+    )
+
+    result = app.run(config)
+
+    assert result.scaler == fit_scaler(result.raw_df, features)
+    assert result.scaler.method == "zscore"
+    assert geometry.features is features and geometry.scaler is result.scaler
+    assert distances.features is features and distances.scaler is result.scaler
+    assert [scaler for _, scaler in clustering.scalers] == [result.scaler, result.scaler]
+    assert all(given is features for given, _ in clustering.scalers)
 
 
 def test_app_run_passes_output_config_and_result_to_writer(

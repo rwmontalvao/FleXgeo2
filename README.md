@@ -35,6 +35,7 @@
 - can cluster conformations residue-by-residue with HDBSCAN in `(curvature, torsion)` space
 - maps the cluster of every model at every residue in one figure
 - can cluster conformations using a whole residue range as one combined geometric signature
+- can add writhing to curvature and torsion, with an arctan torsion transform and feature scaling (`--features`, `--scaling`)
 - writes a `README.md` into every output folder, explaining the results and every file
 
  ---
@@ -165,6 +166,23 @@ To tune `dmax` outlier trimming, set the fraction cutoff for sparse extreme hist
 flexgeo2 path/to/ensemble.pdb --dmax-outlier-fraction 0.02
 ```
 
+By default FleXgeo2 uses raw curvature and torsion, as in the 2019 method. To add
+writhing, compress torsion spikes and scale the features so none dominates:
+
+```bash
+flexgeo2 path/to/ensemble.pdb \
+  --features curvature,torsion,writhing \
+  --torsion-transform arctan --torsion-scale 1.0 \
+  --scaling robust
+```
+
+`dmax`, the distances to the reference and both clustering modes then use these
+features. The scaler is fitted once per feature over all residues and models (`zscore`:
+mean and SD; `robust`: median and IQR / 1.349) and recorded in `run.json`. Statistics
+columns stay in raw units. `dmax` values are only comparable between runs with the same
+features and scaling. With more than two features, use a scaling: FleXgeo2 warns
+otherwise.
+
 To compare the ensemble against a reference model already present in the input:
 
 ```bash
@@ -274,9 +292,10 @@ first, and any other files in the folder are kept.
 - Chains, reference models and residue ranges are validated before Melodia runs, so input mistakes fail fast with a one-line error.
 - `geometry/residues.csv` includes `dmax`. The trimmed extrema used to compute it (`curvature_dmax_min`, `curvature_dmax_max`, `torsion_dmax_min`, `torsion_dmax_max`) and the histogram bin widths are in `AnalysisResult.residue_summary_df` when using FleXgeo2 from Python (see notebook 06).
 - Melodia (0.1.9 and later) leaves curvature and torsion undefined (NaN) at the first and last residue of each chain. These residues get an undefined `dmax` and reference distance, are labelled noise when clustering, and are left out of residue-range features. README.md and the terminal summary list them.
+- Melodia leaves writhing undefined at the first and last two residues of each chain. With `--features ...,writhing`, those residues have no `dmax` or reference distance and are noise in per-residue clustering.
 - `dmax` trims only sparse extreme histogram bins. The default threshold is `0.01`, meaning only extreme bins with less than 1% of a residue's observations are ignored.
 - The model summaries (`geometry/models.csv`, and `geometry/models_by_chain.csv` for multi-chain input) include the mean absolute deviation from the ensemble mean, which is useful as a first-pass conformational variability signal.
-- Distance matrices use rows for ensemble models and columns for residues, with each cell storing the Euclidean distance to the chosen reference in `(curvature, torsion)` space.
+- Distance matrices use rows for ensemble models and columns for residues, with each cell storing the Euclidean distance to the chosen reference in `(curvature, torsion)` space, or in the space of the features chosen with `--features`.
 - Residue clustering treats each residue independently and clusters the ensemble conformations using only that residue's curvature and torsion values.
 - Residue-range clustering concatenates curvature and torsion values across the selected window into one feature vector per conformation, then runs one HDBSCAN solution for that whole region.
 

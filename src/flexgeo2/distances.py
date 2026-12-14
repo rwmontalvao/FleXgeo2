@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from flexgeo2.config import FeatureConfig
+from flexgeo2.geometry import statistics_features
+
+if TYPE_CHECKING:
+    from flexgeo2.features import FittedScaler
+
 
 class DistanceService:
-    """Reference-state selection and curvature/torsion distance analysis."""
+    """Reference-state selection and distance to the reference in feature space."""
 
     def select_reference_rows(self, df, model_id: str | None):
         available_models = [str(model) for model in df["model"].drop_duplicates().tolist()]
@@ -36,13 +44,33 @@ class DistanceService:
         matrix.columns.name = "residue_label"
         return matrix
 
-    def compute(self, raw_df, reference_df, reference_label: str):
+    def compute(
+        self,
+        raw_df,
+        reference_df,
+        reference_label: str,
+        features: FeatureConfig | None = None,
+        scaler: FittedScaler | None = None,
+    ):
+        """Distance of every model to the reference, residue by residue.
+
+        The distance is Euclidean over the transformed and scaled ``features`` (raw
+        curvature and torsion by default). The scaler is fitted on the ensemble
+        (``raw_df``) when not given, and applied unchanged to the reference. The
+        descriptor columns of the result are raw values.
+        """
+        from flexgeo2.features import feature_matrix, fit_scaler
+
+        features = features if features is not None else FeatureConfig()
+        names = list(features.names)
+        if scaler is None:
+            scaler = fit_scaler(raw_df, features)
+        raw_columns = statistics_features(names)
+        reference_columns = {column: f"reference_{column}" for column in raw_columns}
+
         comparison = raw_df.merge(
-            reference_df[["chain", "order", "residue_label", "curvature", "torsion"]].rename(
-                columns={
-                    "curvature": "reference_curvature",
-                    "torsion": "reference_torsion",
-                }
+            reference_df[["chain", "order", "residue_label", *raw_columns]].rename(
+                columns=reference_columns
             ),
             on=["chain", "order", "residue_label"],
             how="inner",
@@ -53,10 +81,19 @@ class DistanceService:
                 "No overlapping residues were found between the ensemble and the reference state."
             )
 
-        comparison["distance_to_reference"] = (
-            (comparison["curvature"] - comparison["reference_curvature"]) ** 2
-            + (comparison["torsion"] - comparison["reference_torsion"]) ** 2
-        ) ** 0.5
+        model_features = feature_matrix(comparison, features, scaler)
+        reference_features = feature_matrix(
+            comparison[[reference_columns[name] for name in names]].rename(
+                columns={reference_columns[name]: name for name in names}
+            ),
+            features,
+            scaler,
+        )
+        squared = None
+        for name in names:
+            term = (model_features[name] - reference_features[name]) ** 2
+            squared = term if squared is None else squared + term
+        comparison["distance_to_reference"] = squared**0.5
         comparison["reference_label"] = reference_label
 
         distance_long = comparison[
@@ -66,10 +103,8 @@ class DistanceService:
                 "order",
                 "name",
                 "residue_label",
-                "curvature",
-                "torsion",
-                "reference_curvature",
-                "reference_torsion",
+                *raw_columns,
+                *reference_columns.values(),
                 "distance_to_reference",
                 "reference_label",
             ]

@@ -104,6 +104,34 @@ model numbers, so results and scripts written for it need updating: see
 
 ### Added
 
+- **Configurable features and scaling** (`AnalysisConfig.features`, a `FeatureConfig`):
+  `--features curvature,torsion,writhing`, `--torsion-transform {none,arctan}`,
+  `--torsion-scale FLOAT` and `--scaling {none,zscore,robust}`. dmax, the distances to
+  the reference and both clustering modes use the chosen features. The defaults (raw
+  curvature and torsion) are the 2019 method, and every output is unchanged without
+  these options.
+  - dmax is the diagonal of the trimmed box over all features,
+    sqrt(sum_f (max_f - min_f)^2). Values are only comparable between runs with the same
+    features and scaling.
+  - The scaler is fitted once per feature, pooled over all residues and models of the
+    ensemble (never per residue), ignoring undefined values; a constant feature gets
+    scale 1. z-score uses the mean and population SD, robust the median and IQR / 1.349.
+    The reference is scaled with the ensemble's scaler. The transform is applied before
+    scaling. New module `flexgeo2.features` (`transform_features`, `fit_scaler`,
+    `feature_matrix`, `FittedScaler`); the fitted scaler is in `AnalysisResult.scaler`
+    and in `run.json` under `scaler`.
+  - Extra features add `<feature>_mean`, `_std`, `_min` and `_max` (raw units) to
+    `geometry/residues.csv`, `<feature>` and `reference_<feature>` to
+    `reference/distances.csv`, and `<feature>` to `clusters/assignments.csv`; the
+    `<feature>_dmax_*` columns are in `AnalysisResult.residue_summary_df`.
+  - Melodia leaves writhing undefined at the first and last two residues of a chain.
+    There, dmax and the distance to the reference are undefined and the residue is all
+    noise in per-residue clustering; residue-range clustering leaves out only the
+    undefined writhing. README.md and the terminal summary list these residues.
+  - Allowed features are `curvature`, `torsion` and `writhing`: `phi` and `psi` are
+    rejected (periodic angles), as is `arc_length` for now. More than two features
+    without scaling gives a warning. README.md names the features and scaling when they
+    are not the defaults.
 - With more than 4 chains, `overview.png`, `reference/heatmap.png` and
   `clusters/clusters.png` are written one per chain (`overview_A.png`, ...); a single
   overview for 24 chains would be 231 inches tall.

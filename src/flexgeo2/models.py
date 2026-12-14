@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from flexgeo2.config import AnalysisConfig, PathLike
+from flexgeo2.features import FittedScaler
 
 if TYPE_CHECKING:
     # Imported for annotations only: pandas takes most of a second to import, and
@@ -15,10 +16,12 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class DistanceResult:
-    """Distance of every model to the reference in (curvature, torsion) space.
+    """Distance of every model to the reference in feature space (by default raw
+    curvature and torsion; see ``AnalysisConfig.features``).
 
     - ``long_df``: one row per model and residue, with the model's and the reference's
-      curvature and torsion and ``distance_to_reference`` (``reference/distances.csv``).
+      raw curvature, torsion and other features, and ``distance_to_reference``, computed
+      on the transformed and scaled features (``reference/distances.csv``).
     - ``summary_df``: one row per residue: mean, SD, min and max distance
       (``reference/residues.csv``).
     - ``reference_label``: the reference, e.g. ``"input model 1"``.
@@ -35,7 +38,8 @@ class DistanceResult:
 
 @dataclass(slots=True)
 class ResidueClusteringResult:
-    """HDBSCAN clusters of each residue's (curvature, torsion) values across models.
+    """HDBSCAN clusters of each residue's feature values (by default curvature and
+    torsion) across models.
 
     - ``assignments_df``: one row per model and residue, with ``cluster`` (-1 is noise)
       and ``cluster_probability`` (``clusters/assignments.csv``).
@@ -93,9 +97,10 @@ class AnalysisResult:
 
     - ``raw_df``: Melodia descriptors, one row per model and residue
       (``geometry/descriptors.csv``).
-    - ``residue_summary_df``: one row per residue: curvature and torsion statistics
-      across models and ``dmax`` (``geometry/residues.csv``, which leaves out the
-      ``*_dmax_*`` columns that show how ``dmax`` was computed).
+    - ``residue_summary_df``: one row per residue: raw curvature and torsion statistics
+      (and those of any other feature) across models and ``dmax`` over the transformed
+      and scaled features (``geometry/residues.csv``, which leaves out the ``*_dmax_*``
+      columns that show how ``dmax`` was computed).
     - ``model_summary_df``: one row per model and chain (``geometry/models_by_chain.csv``,
       written when the input has more than one chain).
     - ``overall_model_summary_df``: one row per model, all chains together
@@ -103,6 +108,8 @@ class AnalysisResult:
     - ``distance_result``, ``residue_clustering``, ``residue_range_clustering``: results
       of the optional analyses, ``None`` when they did not run.
     - ``config``: the configuration of the run; ``outputs``: the files written, if any.
+    - ``scaler``: the feature scaler fitted on the ensemble (center and scale per feature,
+      in transformed units); identity with the default settings.
     """
 
     pdb_file: Path
@@ -115,6 +122,7 @@ class AnalysisResult:
     residue_range_clustering: ResidueRangeClusteringResult | None = None
     config: AnalysisConfig | None = None
     outputs: OutputArtifacts | None = None
+    scaler: FittedScaler | None = None
 
     def save(self, output_dir: PathLike, overwrite: bool = False) -> OutputArtifacts:
         """Write the output folder for this result: tables, figures, README.md, run.json.

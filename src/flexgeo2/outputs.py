@@ -5,7 +5,7 @@ from pathlib import Path
 
 from flexgeo2.config import MAX_CHAINS_PER_FIGURE, OutputConfig
 from flexgeo2.distances import DistanceService
-from flexgeo2.geometry import DMAX_DETAIL_COLUMNS
+from flexgeo2.geometry import is_dmax_detail_column
 from flexgeo2.models import AnalysisResult, OutputArtifacts
 from flexgeo2.plotting import (
     ClusterMapPlotter,
@@ -164,7 +164,7 @@ class OutputWriter:
         residue_columns = [
             column
             for column in result.residue_summary_df.columns
-            if column not in DMAX_DETAIL_COLUMNS
+            if not is_dmax_detail_column(column)
         ]
         result.residue_summary_df[residue_columns].to_csv(
             artifacts.residue_summary_csv, index=False

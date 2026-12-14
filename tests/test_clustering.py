@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 
 from flexgeo2.clustering import ClusteringService, clustering_parameters
+from flexgeo2.config import FeatureConfig
+from flexgeo2.features import feature_matrix, fit_scaler
 
 
 def test_parse_residue_range_accepts_start_and_end() -> None:
@@ -472,3 +474,120 @@ def test_cluster_residue_ranges_rejects_a_window_with_no_defined_residue() -> No
 
     with pytest.raises(ValueError, match="no residue with defined curvature and torsion"):
         ClusteringService().cluster_residue_ranges(raw_df, ["1-1"], 5, None)
+
+
+# Configurable features: clustering runs on the transformed and scaled features.
+
+THREE_FEATURES = FeatureConfig(names=("curvature", "torsion", "writhing"), scaling="zscore")
+
+
+def _with_writhing(raw_df: pd.DataFrame, expected_groups: dict, values=(0.0, 0.5)) -> pd.DataFrame:
+    """Add a writhing column that separates the groups (curvature and torsion do not)."""
+    rng = np.random.default_rng(1)
+    group = raw_df["model"].map(expected_groups) % len(values)
+    writhing = np.asarray(values)[group] + rng.normal(0.0, 0.01, len(raw_df))
+    return raw_df.assign(writhing=writhing)
+
+
+@pytest.fixture
+def recorded_fits(monkeypatch: pytest.MonkeyPatch) -> list[np.ndarray]:
+    """Matrices passed to HDBSCAN.fit_predict, in call order."""
+    import hdbscan
+
+    fits = []
+    real_hdbscan = hdbscan.HDBSCAN
+
+    class RecordingHDBSCAN(real_hdbscan):
+        def fit_predict(self, X, y=None):
+            fits.append(np.array(X, copy=True))
+            return super().fit_predict(X, y)
+
+    monkeypatch.setattr(hdbscan, "HDBSCAN", RecordingHDBSCAN)
+    return fits
+
+
+def test_cluster_residues_uses_the_configured_features() -> None:
+    # Two groups of 20 models at the same curvature and torsion, apart in writhing.
+    raw_df, expected_groups = _blob_frame({1: [(0.3, 0.2), (0.3, 0.2)]})
+    raw_df = _with_writhing(raw_df, expected_groups)
+    # Unscaled: z-scoring would blow the 0.01 curvature/torsion noise up to unit variance.
+    features = FeatureConfig(names=("curvature", "torsion", "writhing"))
+
+    _, without = ClusteringService().cluster_residues(raw_df, 5, None)
+    assignments, with_writhing = ClusteringService().cluster_residues(
+        raw_df, 5, None, features=features
+    )
+
+    assert without.iloc[0]["n_clusters"] == 1
+    assert with_writhing.iloc[0]["n_clusters"] == 2
+    _assert_labels_match_groups(assignments["cluster"], assignments["model"].map(expected_groups))
+    # Raw descriptors are kept, writhing included.
+    assert assignments.columns.tolist()[5:8] == ["curvature", "torsion", "writhing"]
+    assert assignments["writhing"].tolist() == raw_df.sort_values("model")["writhing"].tolist()
+
+
+def test_cluster_residues_clusters_the_scaled_features(recorded_fits: list) -> None:
+    raw_df, expected_groups = _blob_frame({1: [(0.2, -0.5), (0.8, 0.5)]})
+    raw_df = _with_writhing(raw_df, expected_groups)
+    scaler = fit_scaler(raw_df, THREE_FEATURES)
+
+    ClusteringService().cluster_residues(raw_df, 5, None, features=THREE_FEATURES, scaler=scaler)
+
+    [fitted] = recorded_fits
+    expected = feature_matrix(raw_df, THREE_FEATURES, scaler).to_numpy()
+    np.testing.assert_allclose(fitted, expected)
+
+
+def test_cluster_residue_ranges_concatenate_all_features_of_all_residues(
+    recorded_fits: list,
+) -> None:
+    raw_df, expected_groups = _blob_frame(
+        {10: [(0.2, -0.5), (0.8, 0.5)], 11: [(0.4, 0.1), (0.4, 0.9)], 12: [(0.5, 0.5)]}
+    )
+    raw_df = _with_writhing(raw_df, expected_groups)
+
+    assignments, summary = ClusteringService().cluster_residue_ranges(
+        raw_df, ["10-12"], 5, None, features=THREE_FEATURES
+    )
+
+    [fitted] = recorded_fits
+    assert fitted.shape == (raw_df["model"].nunique(), 3 * 3)
+    assert summary.iloc[0]["n_clusters"] == 2
+    _assert_labels_match_groups(
+        assignments.set_index("model")["cluster"],
+        assignments.set_index("model")
+        .index.map(expected_groups)
+        .to_series(index=assignments["model"]),
+    )
+
+
+def test_writhing_undefined_at_a_residue_is_noise_and_left_out_of_ranges(
+    recorded_fits: list,
+) -> None:
+    # Melodia leaves writhing undefined at the first and last two residues of a chain,
+    # where curvature and torsion are defined at the second one.
+    raw_df, expected_groups = _blob_frame(
+        {2: [(0.3, 0.3)], 3: [(0.2, -0.5), (0.8, 0.5)], 4: [(0.4, 0.1), (0.4, 0.9)]}
+    )
+    raw_df = _with_writhing(raw_df, expected_groups)
+    raw_df.loc[raw_df["order"] == 2, "writhing"] = np.nan
+
+    assignments, summary = ClusteringService().cluster_residues(
+        raw_df, 5, None, features=THREE_FEATURES
+    )
+    summary = summary.set_index("order")
+    assert summary.loc[2, "n_clusters"] == 0
+    assert summary.loc[2, "noise_fraction"] == 1.0
+    residue_two = assignments[assignments["order"] == 2]
+    assert residue_two["writhing"].isna().all()  # undefined, never turned into 0
+    assert (residue_two["cluster_probability"] == 0.0).all()
+
+    recorded_fits.clear()
+    _, ranges = ClusteringService().cluster_residue_ranges(
+        raw_df, ["2-4"], 5, None, features=THREE_FEATURES
+    )
+    # Residue 2 keeps its curvature and torsion; only its writhing is left out.
+    [fitted] = recorded_fits
+    assert fitted.shape[1] == 3 * 3 - 1
+    assert ranges.iloc[0]["residues_used"] == 3
+    assert ranges.iloc[0]["n_clusters"] == 2

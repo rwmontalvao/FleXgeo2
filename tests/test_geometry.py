@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
 
-from flexgeo2.geometry import GeometryService
+from flexgeo2.config import FeatureConfig
+from flexgeo2.features import fit_scaler
+from flexgeo2.geometry import DMAX_DETAIL_COLUMNS, GeometryService, dmax_detail_columns
 
 
 def test_filter_chains_keeps_requested_chains(normalized_geometry_df: pd.DataFrame) -> None:
@@ -376,3 +380,118 @@ def test_summarize_keeps_undefined_residues_undefined() -> None:
     undefined = GeometryService.undefined_residues(df).set_index("order")
     assert undefined["undefined_models"].to_dict() == {1: 3, 2: 1}
     assert undefined["models"].to_dict() == {1: 3, 2: 3}
+
+
+def _three_feature_residue(curvature, torsion, writhing) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "model": range(1, len(curvature) + 1),
+            "chain": "A",
+            "order": 5,
+            "name": "ALA",
+            "residue_label": "ALA5",
+            "curvature": curvature,
+            "torsion": torsion,
+            "writhing": writhing,
+        }
+    )
+
+
+def test_summarize_three_feature_dmax_is_the_box_diagonal() -> None:
+    # Five models: every histogram bin holds at least 20% of them, so nothing is trimmed
+    # and the box is the full range of each feature.
+    df = _three_feature_residue(
+        curvature=[0.40, 0.45, 0.50, 0.55, 0.70],
+        torsion=[0.10, 0.12, 0.20, 0.15, 0.11],
+        writhing=[-0.05, 0.00, 0.10, 0.20, 0.25],
+    )
+    features = FeatureConfig(names=("curvature", "torsion", "writhing"))
+
+    summary = GeometryService().summarize(df, features=features).iloc[0]
+
+    assert summary["dmax"] == pytest.approx(math.sqrt(0.30**2 + 0.10**2 + 0.30**2))
+    assert summary["writhing_dmax_min"] == pytest.approx(-0.05)
+    assert summary["writhing_dmax_max"] == pytest.approx(0.25)
+    assert summary["writhing_mean"] == pytest.approx(0.10)
+    assert summary["writhing_min"] == pytest.approx(-0.05)
+    assert summary["writhing_max"] == pytest.approx(0.25)
+    assert summary["writhing_std"] == pytest.approx(np.std([-0.05, 0.0, 0.1, 0.2, 0.25], ddof=1))
+
+
+def test_summarize_columns_keep_the_2019_layout_and_add_extra_features() -> None:
+    df = _three_feature_residue([0.4, 0.5], [0.1, 0.2], [0.0, 0.1])
+
+    default = GeometryService().summarize(df).columns.tolist()
+    extended = (
+        GeometryService()
+        .summarize(df, features=FeatureConfig(names=("curvature", "torsion", "writhing")))
+        .columns.tolist()
+    )
+
+    assert default == [
+        *("chain", "order", "name", "residue_label"),
+        *(f"curvature_{stat}" for stat in ("mean", "std", "min", "max")),
+        *(f"torsion_{stat}" for stat in ("mean", "std", "min", "max")),
+        "models",
+        *DMAX_DETAIL_COLUMNS,
+        "dmax",
+    ]
+    assert extended == [
+        *default[:12],
+        *(f"writhing_{stat}" for stat in ("mean", "std", "min", "max")),
+        "models",
+        *dmax_detail_columns(("curvature", "torsion", "writhing")),
+        "dmax",
+    ]
+
+
+def test_summarize_statistics_stay_raw_while_dmax_is_scaled() -> None:
+    df = _three_feature_residue(
+        curvature=[0.40, 0.45, 0.50, 0.55, 0.70],
+        torsion=[0.10, 0.12, 0.20, 0.15, 0.11],
+        writhing=[-0.05, 0.00, 0.10, 0.20, 0.25],
+    )
+    features = FeatureConfig(names=("curvature", "torsion", "writhing"), scaling="zscore")
+    scaler = fit_scaler(df, features)
+
+    summary = GeometryService().summarize(df, features=features, scaler=scaler).iloc[0]
+    raw = GeometryService().summarize(df).iloc[0]
+
+    for column in ("curvature_mean", "curvature_min", "torsion_max", "curvature_std"):
+        assert summary[column] == raw[column]
+    assert summary["writhing_min"] == pytest.approx(-0.05)
+    for name in features.names:
+        low = (df[name].min() - scaler.center[name]) / scaler.scale[name]
+        high = (df[name].max() - scaler.center[name]) / scaler.scale[name]
+        assert summary[f"{name}_dmax_min"] == pytest.approx(low)
+        assert summary[f"{name}_dmax_max"] == pytest.approx(high)
+    expected = math.sqrt(
+        sum((np.ptp(df[name]) / scaler.scale[name]) ** 2 for name in features.names)
+    )
+    assert summary["dmax"] == pytest.approx(expected)
+
+
+def test_summarize_with_a_feature_undefined_everywhere_has_no_dmax() -> None:
+    # Melodia leaves writhing undefined at the first and last two residues of a chain,
+    # where curvature and torsion are defined at the second one.
+    nan = float("nan")
+    df = _three_feature_residue([0.4, 0.5, 0.6], [0.1, 0.2, 0.3], [nan, nan, nan])
+    features = FeatureConfig(names=("curvature", "torsion", "writhing"))
+
+    summary = GeometryService().summarize(df, features=features).iloc[0]
+
+    assert math.isnan(summary["dmax"])
+    assert summary[["writhing_mean", "writhing_std", "writhing_min"]].isna().all()
+    assert summary["curvature_mean"] == pytest.approx(0.5)
+    assert summary["curvature_std"] > 0
+    # Without writhing among the features, the same residue has a dmax.
+    assert GeometryService().summarize(df).iloc[0]["dmax"] == pytest.approx(math.hypot(0.2, 0.2))
+
+
+def test_undefined_residues_follow_the_configured_features() -> None:
+    nan = float("nan")
+    df = _three_feature_residue([0.4, 0.5], [0.1, 0.2], [nan, 0.1])
+
+    assert GeometryService.undefined_residues(df).empty
+    undefined = GeometryService.undefined_residues(df, ("curvature", "torsion", "writhing"))
+    assert undefined[["order", "undefined_models", "models"]].values.tolist() == [[5, 1, 2]]

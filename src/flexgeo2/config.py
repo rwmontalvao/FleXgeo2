@@ -13,6 +13,39 @@ PLOT_FORMATS = ("png", "pdf", "svg")
 MAX_CHAINS_PER_FIGURE = 4
 
 
+# Per-residue descriptors that can be used as features. phi and psi are periodic angles,
+# for which Euclidean distance is wrong; arc_length is not supported yet.
+FEATURE_NAMES = ("curvature", "torsion", "writhing")
+DEFAULT_FEATURES = ("curvature", "torsion")
+TORSION_TRANSFORMS = ("none", "arctan")
+SCALINGS = ("none", "zscore", "robust")
+
+
+@dataclass(slots=True)
+class FeatureConfig:
+    """Descriptors used for dmax, reference distances and clustering, and their scaling.
+
+    The defaults (raw curvature and torsion) are the 2019 FleXgeo method. See
+    ``flexgeo2.features`` for how the transform and scaling are applied.
+    """
+
+    names: tuple[str, ...] = DEFAULT_FEATURES
+    # "arctan" replaces torsion by arctan(torsion / torsion_scale), which compresses the
+    # spikes of nearly straight segments and is close to linear for small values.
+    torsion_transform: str = "none"
+    torsion_scale: float = 1.0
+    # One center and scale per feature, fitted on all residues and models together.
+    scaling: str = "none"
+
+    @property
+    def is_default(self) -> bool:
+        return (
+            tuple(self.names) == DEFAULT_FEATURES
+            and self.torsion_transform == "none"
+            and self.scaling == "none"
+        )
+
+
 @dataclass(slots=True)
 class ReferenceConfig:
     """Reference-state comparison options."""
@@ -61,6 +94,7 @@ class AnalysisConfig:
     max_models_in_plot: int = 12
     hide_model_traces: bool = False
     dmax_outlier_fraction: float = 0.01
+    features: FeatureConfig = field(default_factory=FeatureConfig)
     reference: ReferenceConfig | None = None
     clustering: ClusteringConfig = field(default_factory=ClusteringConfig)
     output: OutputConfig = field(default_factory=OutputConfig)

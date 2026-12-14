@@ -2,13 +2,79 @@
 
 from __future__ import annotations
 
+import math
+import warnings
 from pathlib import Path
 
 from flexgeo2.clustering import ClusteringService
-from flexgeo2.config import PLOT_FORMATS, AnalysisConfig
+from flexgeo2.config import (
+    FEATURE_NAMES,
+    PLOT_FORMATS,
+    SCALINGS,
+    TORSION_TRANSFORMS,
+    AnalysisConfig,
+    FeatureConfig,
+)
 from flexgeo2.geometry import GeometryService, StructureInfo
 from flexgeo2.outputs import check_output_dir
 from flexgeo2.selection import parse_residue_selections, select_residues
+
+
+class UnscaledFeaturesWarning(UserWarning):
+    """More than two features are combined without scaling."""
+
+
+# Why some Melodia descriptors cannot be features.
+_REJECTED_FEATURES = {
+    "phi": "phi and psi are periodic angles, and Euclidean distance on them is wrong",
+    "psi": "phi and psi are periodic angles, and Euclidean distance on them is wrong",
+    "arc_length": "arc_length is not supported as a feature yet",
+}
+
+
+def validate_features(features: FeatureConfig) -> None:
+    """Check the feature set, torsion transform and scaling; warn about unscaled mixes."""
+    if isinstance(features.names, str):
+        raise ValueError(
+            "Feature names must be a tuple of names, e.g. ('curvature', 'torsion'), "
+            f"not the string '{features.names}'."
+        )
+    names = list(features.names)
+    if not names:
+        raise ValueError("Give at least one feature, e.g. curvature,torsion.")
+    for name in names:
+        if name in _REJECTED_FEATURES:
+            raise ValueError(f"'{name}' cannot be used as a feature: {_REJECTED_FEATURES[name]}.")
+        if name not in FEATURE_NAMES:
+            raise ValueError(
+                f"Unknown feature '{name}'. Features must be among: {', '.join(FEATURE_NAMES)}."
+            )
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"Feature(s) given more than once: {', '.join(duplicates)}.")
+    if features.torsion_transform not in TORSION_TRANSFORMS:
+        raise ValueError(
+            f"Torsion transform must be one of {', '.join(TORSION_TRANSFORMS)}, "
+            f"not '{features.torsion_transform}'."
+        )
+    if features.torsion_transform == "arctan" and "torsion" not in names:
+        raise ValueError("The arctan torsion transform needs torsion among the features.")
+    try:
+        torsion_scale = float(features.torsion_scale)
+    except (TypeError, ValueError):
+        torsion_scale = math.nan
+    if not math.isfinite(torsion_scale) or torsion_scale <= 0.0:
+        raise ValueError("torsion_scale must be a finite number greater than 0.")
+    if features.scaling not in SCALINGS:
+        raise ValueError(f"Scaling must be one of {', '.join(SCALINGS)}, not '{features.scaling}'.")
+    if len(names) > 2 and features.scaling == "none":
+        warnings.warn(
+            f"{len(names)} features ({', '.join(names)}) are combined without scaling: the "
+            "feature with the largest range will dominate dmax, the distances and the "
+            "clustering. Consider --scaling zscore or --scaling robust.",
+            UnscaledFeaturesWarning,
+            stacklevel=2,
+        )
 
 
 def validate_config(config: AnalysisConfig) -> None:
@@ -22,6 +88,7 @@ def validate_config(config: AnalysisConfig) -> None:
     if config.max_models_in_plot < 0:
         raise ValueError("max_models_in_plot must be zero or a positive integer.")
     GeometryService._validate_dmax_outlier_fraction(config.dmax_outlier_fraction)
+    validate_features(config.features)
 
     reference = config.reference
     if reference is not None:

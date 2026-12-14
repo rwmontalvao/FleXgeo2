@@ -1,13 +1,24 @@
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import pytest
 
-from flexgeo2.config import AnalysisConfig, ClusteringConfig, OutputConfig, ReferenceConfig
+from flexgeo2.config import (
+    AnalysisConfig,
+    ClusteringConfig,
+    FeatureConfig,
+    OutputConfig,
+    ReferenceConfig,
+)
 from flexgeo2.geometry import StructureInfo
 from flexgeo2.outputs import OutputDirectoryNotEmptyError
-from flexgeo2.validation import validate_against_structure, validate_config
+from flexgeo2.validation import (
+    UnscaledFeaturesWarning,
+    validate_against_structure,
+    validate_config,
+)
 
 
 @pytest.fixture
@@ -215,3 +226,68 @@ def test_validate_config_rejects_unknown_plot_format(pdb_file: Path) -> None:
 
     with pytest.raises(ValueError, match="Plot format must be one of png, pdf, svg, not 'jpg'"):
         validate_config(config)
+
+
+# Feature options (FeatureConfig).
+
+
+def test_validate_config_accepts_the_feature_options(pdb_file: Path) -> None:
+    features = FeatureConfig(
+        names=("curvature", "torsion", "writhing"),
+        torsion_transform="arctan",
+        torsion_scale=0.5,
+        scaling="robust",
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validate_config(AnalysisConfig(pdb_file=pdb_file, features=features))
+
+
+@pytest.mark.parametrize(
+    ("features", "message"),
+    [
+        (FeatureConfig(names=()), "at least one feature"),
+        (FeatureConfig(names="curvature"), "must be a tuple of names"),
+        (FeatureConfig(names=("curvature", "phi")), "'phi' cannot be used.*periodic angles"),
+        (FeatureConfig(names=("psi",)), "'psi' cannot be used.*periodic angles"),
+        (FeatureConfig(names=("curvature", "arc_length")), "arc_length is not supported"),
+        (FeatureConfig(names=("curvature", "kappa")), "Unknown feature 'kappa'"),
+        (FeatureConfig(names=("torsion", "curvature", "torsion")), "more than once: torsion"),
+        (FeatureConfig(torsion_transform="log"), "Torsion transform must be one of"),
+        (
+            FeatureConfig(names=("curvature", "writhing"), torsion_transform="arctan"),
+            "arctan torsion transform needs torsion",
+        ),
+        (FeatureConfig(torsion_scale=0.0), "torsion_scale must be a finite number greater"),
+        (FeatureConfig(torsion_scale=-1.0), "torsion_scale must be a finite number greater"),
+        (FeatureConfig(torsion_scale=float("nan")), "torsion_scale must be a finite number"),
+        (FeatureConfig(scaling="minmax"), "Scaling must be one of"),
+    ],
+)
+def test_validate_config_rejects_bad_feature_options(
+    pdb_file: Path, features: FeatureConfig, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        validate_config(AnalysisConfig(pdb_file=pdb_file, features=features))
+
+
+def test_more_than_two_unscaled_features_warn(pdb_file: Path) -> None:
+    features = FeatureConfig(names=("curvature", "torsion", "writhing"))
+
+    with pytest.warns(UnscaledFeaturesWarning, match="largest range will dominate"):
+        validate_config(AnalysisConfig(pdb_file=pdb_file, features=features))
+
+
+@pytest.mark.parametrize(
+    "features",
+    [
+        FeatureConfig(),
+        FeatureConfig(names=("curvature", "writhing")),
+        FeatureConfig(names=("curvature", "torsion", "writhing"), scaling="zscore"),
+    ],
+)
+def test_scaled_or_two_features_do_not_warn(pdb_file: Path, features: FeatureConfig) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validate_config(AnalysisConfig(pdb_file=pdb_file, features=features))

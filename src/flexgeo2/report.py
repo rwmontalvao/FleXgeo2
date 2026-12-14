@@ -13,7 +13,7 @@ from importlib import metadata
 from pathlib import Path
 
 from flexgeo2.clustering import clustering_parameters
-from flexgeo2.config import MAX_CHAINS_PER_FIGURE, PLOT_FORMATS
+from flexgeo2.config import DEFAULT_FEATURES, MAX_CHAINS_PER_FIGURE, PLOT_FORMATS, FeatureConfig
 from flexgeo2.geometry import GeometryService
 from flexgeo2.models import AnalysisResult
 
@@ -42,7 +42,8 @@ _DESCRIPTORS = {
     **_MODEL_RESIDUE,
     **_CURVATURE_TORSION,
     "arc_length": "C-alpha spline arc length over a 3-residue window (A).",
-    "writhing": "Gauss writhing number over a 5-residue window.",
+    "writhing": "Gauss writhing number over a 5-residue window (empty for the first and "
+    "last two residues of a chain).",
     "phi": "Backbone phi dihedral (degrees; empty for the first residue).",
     "psi": "Backbone psi dihedral (degrees; empty for the last residue).",
 }
@@ -77,6 +78,8 @@ class OutputFile:
     display: str
     description: str
     columns: dict[str, str] = field(default_factory=dict)
+    # Columns written only when a feature is used: column name -> feature.
+    only_with: dict[str, str] = field(default_factory=dict)
 
 
 _OVERVIEW = (
@@ -120,7 +123,9 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
     OutputFile(
         "geometry/residues.csv",
         "geometry/residues.csv",
-        "Per-residue statistics over the ensemble, including dmax.",
+        "Per-residue statistics over the ensemble, including dmax. The statistics are in raw "
+        "units; dmax uses the features as transformed and scaled for the run (raw curvature "
+        "and torsion by default; see run.json).",
         {
             **_RESIDUE,
             "curvature_mean": "Mean curvature over models.",
@@ -131,14 +136,22 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
             "torsion_std": "Standard deviation of torsion over models.",
             "torsion_min": "Minimum torsion over models.",
             "torsion_max": "Maximum torsion over models.",
+            "writhing_mean": "Mean writhing number over models (raw units).",
+            "writhing_std": "Standard deviation of the writhing number over models (raw units).",
+            "writhing_min": "Minimum writhing number over models (raw units).",
+            "writhing_max": "Maximum writhing number over models (raw units).",
             "models": "Number of models with this residue.",
             "dmax": (
-                "Spread of the residue in (curvature, torsion) space: diagonal of the "
-                "curvature x torsion range after trimming sparse extreme histogram bins. "
-                "Higher means more flexible. The trimmed ranges are in "
+                "Spread of the residue in feature space: the diagonal of the box spanned "
+                "by each feature's range, after trimming sparse extreme histogram bins, "
+                "computed on the transformed and scaled features (raw curvature and "
+                "torsion by default). Higher means more flexible. Undefined when a feature "
+                "has no defined value at the residue. Only comparable between runs with "
+                "the same features and scaling. The trimmed ranges are in "
                 "AnalysisResult.residue_summary_df when using FleXgeo2 from Python."
             ),
         },
+        only_with={f"writhing_{stat}": "writhing" for stat in ("mean", "std", "min", "max")},
     ),
     OutputFile(
         "geometry/models.csv",
@@ -156,17 +169,23 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
     OutputFile(
         "reference/distances.csv",
         "reference/distances.csv",
-        "Distance to the reference in (curvature, torsion) space, per model and residue.",
+        "Distance to the reference in feature space, per model and residue. Descriptor "
+        "columns are raw values.",
         {
             "model": "PDB MODEL number of the conformation.",
             **_RESIDUE,
             "curvature": "Curvature of this model at this residue (1/A).",
             "torsion": "Torsion of this model at this residue (1/A).",
+            "writhing": "Writhing number of this model at this residue.",
             "reference_curvature": "Curvature of the reference at this residue.",
             "reference_torsion": "Torsion of the reference at this residue.",
-            "distance_to_reference": "Euclidean distance in (curvature, torsion) space.",
+            "reference_writhing": "Writhing number of the reference at this residue.",
+            "distance_to_reference": "Euclidean distance over the features, transformed and "
+            "scaled as for dmax (raw curvature and torsion by default); the reference is "
+            "scaled with the scaler fitted on the ensemble.",
             "reference_label": "Which structure was used as the reference.",
         },
+        only_with={"writhing": "writhing", "reference_writhing": "writhing"},
     ),
     OutputFile(
         "reference/residues.csv",
@@ -194,13 +213,16 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
         "clusters/assignments.csv",
         "clusters/assignments.csv",
         "HDBSCAN cluster of every model at every residue, clustered independently per "
-        "residue in (curvature, torsion) space.",
+        "residue in feature space (raw curvature and torsion by default; transformed and "
+        "scaled as for dmax). Descriptor columns are raw values.",
         {
             **_MODEL_RESIDUE,
             **_CURVATURE_TORSION,
+            "writhing": "Gauss writhing number at this residue.",
             "cluster": "Cluster label at this residue; -1 means noise (no cluster).",
             "cluster_probability": "HDBSCAN membership strength (0 for noise).",
         },
+        only_with={"writhing": "writhing"},
     ),
     OutputFile(
         "clusters/residues.csv",
@@ -222,8 +244,9 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
     OutputFile(
         "range_clusters/assignments.csv",
         "range_clusters/assignments.csv",
-        "HDBSCAN cluster of every model for each residue range, using the curvature and "
-        "torsion of all residues in the range together.",
+        "HDBSCAN cluster of every model for each residue range, using every feature of all "
+        "residues in the range together (raw curvature and torsion by default; transformed "
+        "and scaled as for dmax).",
         {
             **_RANGE,
             "model": "PDB MODEL number of the conformation.",
@@ -242,8 +265,8 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
         {
             **_RANGE,
             "residues": "Number of residues in the range.",
-            "residues_used": "Residues in the range whose curvature and torsion are defined "
-            "(chain ends, where Melodia leaves them undefined, are left out).",
+            "residues_used": "Residues in the range with at least one defined feature (chain "
+            "ends, where Melodia leaves them undefined, are left out).",
             "models": "Number of models in the range (models with an undefined value are "
             "labelled noise).",
             "n_clusters": "Number of clusters found (noise excluded).",
@@ -267,13 +290,19 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
 )
 
 
-def file_guide(plot_format: str = "png") -> tuple[OutputFile, ...]:
-    """The file guide with figure names in ``plot_format``."""
+def file_guide(plot_format: str = "png", features=DEFAULT_FEATURES) -> tuple[OutputFile, ...]:
+    """The file guide with figure names in ``plot_format`` and the columns written for
+    ``features``."""
     return tuple(
         dataclasses.replace(
             entry,
             pattern=entry.pattern.replace("{ext}", plot_format),
             display=entry.display.replace("{ext}", plot_format),
+            columns={
+                column: description
+                for column, description in entry.columns.items()
+                if entry.only_with.get(column) in (None, *features)
+            },
         )
         for entry in FILE_GUIDE
     )
@@ -294,6 +323,10 @@ def written_files(output_dir: Path) -> list[str]:
                 if path.is_file()
             )
     return sorted(found | {"README.md", "run.json"})
+
+
+def _features(result: AnalysisResult) -> FeatureConfig:
+    return result.config.features if result.config is not None else FeatureConfig()
 
 
 def _plot_format(result: AnalysisResult) -> str:
@@ -357,6 +390,8 @@ def build_manifest(result: AnalysisResult, output_dir: Path, created: datetime) 
         },
         "reference": reference,
         "parameters": _jsonable(dataclasses.asdict(config)) if config is not None else None,
+        # Center and scale of each feature, fitted on the ensemble (transformed units).
+        "scaler": result.scaler.to_dict() if result.scaler is not None else None,
         # The HDBSCAN settings actually used, with defaults filled in.
         "hdbscan": _hdbscan_settings(result),
         "environment": {
@@ -430,6 +465,9 @@ def _analyses(result: AnalysisResult) -> list[str]:
         "- Backbone geometry: curvature, torsion and dmax"
         + (f" (dmax outlier fraction {fraction})." if fraction is not None else ".")
     )
+    features = _features(result)
+    if not features.is_default:
+        lines.append(f"- {_feature_settings(features)}")
     if result.distance_result is not None:
         lines.append(f"- Distance to reference: {result.distance_result.reference_label}.")
     settings = _hdbscan_settings(result)
@@ -449,9 +487,36 @@ def _analyses(result: AnalysisResult) -> list[str]:
     return lines
 
 
+def _feature_settings(features: FeatureConfig) -> str:
+    """README sentence on a non-default feature set, transform and scaling."""
+    names = list(features.names)
+    if features.torsion_transform == "arctan":
+        names = [
+            f"arctan(torsion / {features.torsion_scale:g})" if name == "torsion" else name
+            for name in names
+        ]
+    scaling = {
+        "none": "no scaling",
+        "zscore": "z-score scaling (mean and standard deviation)",
+        "robust": "robust scaling (median and interquartile range / 1.349)",
+    }[features.scaling]
+    fitted = (
+        ", fitted once per feature over all residues and models (see `scaler` in run.json)"
+        if features.scaling != "none"
+        else ""
+    )
+    return (
+        f"Features: {', '.join(names)}, with {scaling}{fitted}. dmax, the distances to the "
+        "reference and the clustering use these features; statistics columns stay in raw "
+        "units. dmax values are only comparable between runs with the same features and "
+        "scaling."
+    )
+
+
 def _undefined_summary(result: AnalysisResult, limit: int = 10) -> str | None:
-    """One sentence on residues with undefined curvature/torsion, or None if there are none."""
-    undefined = GeometryService.undefined_residues(result.raw_df)
+    """One sentence on residues with undefined features, or None if there are none."""
+    features = _features(result)
+    undefined = GeometryService.undefined_residues(result.raw_df, features.names)
     if undefined.empty:
         return None
     shown = []
@@ -461,11 +526,19 @@ def _undefined_summary(result: AnalysisResult, limit: int = 10) -> str | None:
             label += f" ({int(row['undefined_models'])} of {int(row['models'])} models)"
         shown.append(label)
     more = f", and {len(undefined) - limit} more" if len(undefined) > limit else ""
+    residues = f"{len(undefined)} residue{'s' if len(undefined) != 1 else ''}"
+    if tuple(features.names) == DEFAULT_FEATURES:
+        return (
+            f"Curvature and torsion are undefined at {residues}: {', '.join(shown)}{more}. "
+            "Melodia leaves them undefined at chain ends. Undefined values are left out of "
+            "dmax, the reference distances and the clustering."
+        )
     return (
-        f"Curvature and torsion are undefined at {len(undefined)} "
-        f"residue{'s' if len(undefined) != 1 else ''}: {', '.join(shown)}{more}. "
-        "Melodia leaves them undefined at chain ends. Undefined values are left out of dmax, "
-        "the reference distances and the clustering."
+        f"Features ({', '.join(features.names)}) are undefined at {residues}: "
+        f"{', '.join(shown)}{more}. Melodia leaves curvature and torsion undefined at chain "
+        "ends, and writhing at the first and last two residues. Undefined values are left "
+        "out of dmax, the reference distances and the clustering; a residue where a feature "
+        "is undefined in every model has no dmax."
     )
 
 
@@ -528,9 +601,9 @@ def _key_results(result: AnalysisResult, top: int = 5) -> list[str]:
     return lines
 
 
-def _file_guide(output_dir: Path, plot_format: str) -> list[str]:
+def _file_guide(output_dir: Path, plot_format: str, features=DEFAULT_FEATURES) -> list[str]:
     lines = []
-    for entry in file_guide(plot_format):
+    for entry in file_guide(plot_format, features):
         if entry.pattern not in ("README.md", "run.json") and not any(
             path.is_file() for path in output_dir.glob(entry.pattern)
         ):
@@ -571,7 +644,7 @@ def render_readme(result: AnalysisResult, output_dir: Path, created: datetime) -
         "",
         "## Files",
         "",
-        *_file_guide(output_dir, _plot_format(result)),
+        *_file_guide(output_dir, _plot_format(result), tuple(_features(result).names)),
     ]
     return "\n".join(lines).rstrip() + "\n"
 
@@ -598,12 +671,13 @@ def render_terminal_summary(result: AnalysisResult, top: int = 3) -> str:
         return ", ".join(f"{_residue(row)} ({row[column]:.3f})" for _, row in frame.iterrows())
 
     lines.append(f"Most flexible residues (dmax): {residues(_most_flexible(result, top), 'dmax')}")
-    undefined = GeometryService.undefined_residues(result.raw_df)
+    feature_names = tuple(_features(result).names)
+    undefined = GeometryService.undefined_residues(result.raw_df, feature_names)
     if not undefined.empty:
         shown = ", ".join(_residue(row) for _, row in undefined.head(6).iterrows())
         more = ", ..." if len(undefined) > 6 else ""
         lines.append(
-            f"Undefined curvature/torsion (left out): {len(undefined)} residue"
+            f"Undefined {'/'.join(feature_names)} (left out): {len(undefined)} residue"
             f"{'s' if len(undefined) != 1 else ''} ({shown}{more})"
         )
     if result.distance_result is not None:

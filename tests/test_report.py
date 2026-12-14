@@ -11,6 +11,8 @@ import pytest
 
 from flexgeo2 import AnalysisConfig, ClusteringConfig, FlexGeo2App
 from flexgeo2.cli.main import main
+from flexgeo2.config import FeatureConfig
+from flexgeo2.features import fit_scaler
 from flexgeo2.report import file_guide, render_readme, render_terminal_summary, written_files
 
 pytest.importorskip("melodia_py")
@@ -352,3 +354,137 @@ def test_readme_names_the_residues_with_undefined_geometry() -> None:
     assert main([str(MINI_ENSEMBLE), "--output-dir", "out"]) == 0
     readme = Path("out", "README.md").read_text()
     assert "Curvature and torsion are undefined at 2 residues: A MET1, A GLY10." in readme
+
+
+# Feature options: columns, run.json and README for a run with writhing, arctan and
+# robust scaling.
+
+FEATURE_ARGUMENTS = [
+    "--features",
+    "curvature,torsion,writhing",
+    "--torsion-transform",
+    "arctan",
+    "--torsion-scale",
+    "0.5",
+    "--scaling",
+    "robust",
+]
+THREE_FEATURES = ("curvature", "torsion", "writhing")
+
+
+@pytest.fixture(scope="module")
+def feature_run(tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Path) -> Path:
+    output_dir = tmp_path_factory.mktemp("features") / "out"
+    exit_code = main(
+        [
+            str(two_chain_ensemble),
+            "--output-dir",
+            str(output_dir),
+            "--reference-model",
+            "1",
+            "--cluster-residues",
+            "--cluster-residue-range",
+            "2-5",
+            "--cluster-min-size",
+            "2",
+            *FEATURE_ARGUMENTS,
+        ]
+    )
+    assert exit_code == 0
+    return output_dir
+
+
+def test_every_csv_column_is_described_for_extra_features(feature_run: Path) -> None:
+    guide = {entry.pattern: entry for entry in file_guide("png", THREE_FEATURES)}
+
+    for name in files_on_disk(feature_run):
+        if not name.endswith(".csv"):
+            continue
+        columns = pd.read_csv(feature_run / name, nrows=0).columns.tolist()
+        assert set(columns) == set(guide[name].columns), name
+
+    residues = pd.read_csv(feature_run / "geometry" / "residues.csv", nrows=0).columns
+    assert {"writhing_mean", "writhing_std", "writhing_min", "writhing_max"} <= set(residues)
+    assert not [column for column in residues if "_dmax_" in column]
+
+
+def test_readme_describes_the_extra_feature_columns(feature_run: Path) -> None:
+    readme = (feature_run / "README.md").read_text()
+
+    for entry in file_guide("png", THREE_FEATURES):
+        if (feature_run / entry.pattern).is_file():
+            for column in entry.columns:
+                assert f"`{column}`" in readme, (entry.display, column)
+    assert "`reference_writhing`" in readme
+
+
+def test_default_guide_leaves_out_the_extra_feature_columns() -> None:
+    guide = {entry.pattern: entry for entry in file_guide()}
+
+    assert "writhing_mean" not in guide["geometry/residues.csv"].columns
+    assert "reference_writhing" not in guide["reference/distances.csv"].columns
+    assert "writhing" not in guide["clusters/assignments.csv"].columns
+    assert "writhing" in guide["geometry/descriptors.csv"].columns  # always written
+
+
+def test_manifest_records_the_features_and_the_fitted_scaler(feature_run: Path) -> None:
+    manifest = json.loads((feature_run / "run.json").read_text())
+
+    assert manifest["parameters"]["features"] == {
+        "names": list(THREE_FEATURES),
+        "torsion_transform": "arctan",
+        "torsion_scale": 0.5,
+        "scaling": "robust",
+    }
+    scaler = manifest["scaler"]
+    assert scaler["method"] == "robust"
+    descriptors = pd.read_csv(feature_run / "geometry" / "descriptors.csv")
+    expected = fit_scaler(
+        descriptors,
+        FeatureConfig(
+            names=THREE_FEATURES, torsion_transform="arctan", torsion_scale=0.5, scaling="robust"
+        ),
+    )
+    assert list(scaler["center"]) == list(THREE_FEATURES)
+    for name in THREE_FEATURES:
+        assert scaler["center"][name] == pytest.approx(expected.center[name])
+        assert scaler["scale"][name] == pytest.approx(expected.scale[name])
+        assert scaler["scale"][name] > 0
+
+
+def test_manifest_records_the_default_features_and_identity_scaler(full_run: Path) -> None:
+    manifest = json.loads((full_run / "run.json").read_text())
+
+    assert manifest["parameters"]["features"] == {
+        "names": ["curvature", "torsion"],
+        "torsion_transform": "none",
+        "torsion_scale": 1.0,
+        "scaling": "none",
+    }
+    assert manifest["scaler"] == {
+        "method": "none",
+        "center": {"curvature": 0.0, "torsion": 0.0},
+        "scale": {"curvature": 1.0, "torsion": 1.0},
+    }
+
+
+def test_readme_names_non_default_features_and_scaling(feature_run: Path, full_run: Path) -> None:
+    readme = (feature_run / "README.md").read_text()
+
+    assert (
+        "- Features: curvature, arctan(torsion / 0.5), writhing, with robust scaling (median "
+        "and interquartile range / 1.349), fitted once per feature over all residues and "
+        "models (see `scaler` in run.json)." in readme
+    )
+    assert "only comparable between runs with the same features and scaling" in readme
+    assert "- Features:" not in (full_run / "README.md").read_text()
+
+
+def test_readme_names_residues_with_undefined_writhing(feature_run: Path) -> None:
+    readme = (feature_run / "README.md").read_text()
+
+    # Writhing is undefined at the first and last two residues of each chain.
+    assert (
+        "Features (curvature, torsion, writhing) are undefined at 8 residues: A MET1, A GLN2, "
+        "A THR9, A GLY10, B MET1, B GLN2, B THR9, B GLY10."
+    ) in readme

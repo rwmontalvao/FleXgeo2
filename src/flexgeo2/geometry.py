@@ -3,12 +3,19 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from flexgeo2.config import DEFAULT_FEATURES, FeatureConfig
+
+if TYPE_CHECKING:
+    from flexgeo2.features import FittedScaler
 
 # Columns that identify a row of per-model, per-residue tables, in output order.
 DESCRIPTOR_KEYS = ("chain", "model", "order", "name", "residue_label")
 
-# residue_summary_df columns that explain how dmax was computed; kept for the library,
-# left out of geometry/residues.csv.
+# residue_summary_df columns that explain how dmax was computed with the default features;
+# kept for the library, left out of geometry/residues.csv. Other feature sets add
+# <feature>_dmax_* columns: see dmax_detail_columns().
 DMAX_DETAIL_COLUMNS = (
     "curvature_dmax_min",
     "curvature_dmax_max",
@@ -17,6 +24,24 @@ DMAX_DETAIL_COLUMNS = (
     "curvature_dmax_bin_width",
     "torsion_dmax_bin_width",
 )
+
+
+def dmax_detail_columns(features=DEFAULT_FEATURES) -> list[str]:
+    """residue_summary_df columns that explain how dmax was computed, for ``features``."""
+    names = list(features)
+    return [f"{name}_dmax_{end}" for name in names for end in ("min", "max")] + [
+        f"{name}_dmax_bin_width" for name in names
+    ]
+
+
+def is_dmax_detail_column(column: str) -> bool:
+    return column.endswith(("_dmax_min", "_dmax_max", "_dmax_bin_width"))
+
+
+def statistics_features(features=DEFAULT_FEATURES) -> list[str]:
+    """Descriptors with raw statistics columns: curvature and torsion always, then the
+    other configured features."""
+    return list(DEFAULT_FEATURES) + [name for name in features if name not in DEFAULT_FEATURES]
 
 
 @dataclass(slots=True)
@@ -197,61 +222,82 @@ class GeometryService:
 
         return float(retained_values.min()), float(retained_values.max()), bin_width
 
-    def summarize(self, df, dmax_outlier_fraction: float = 0.01):
+    def summarize(
+        self,
+        df,
+        dmax_outlier_fraction: float = 0.01,
+        features: FeatureConfig | None = None,
+        scaler: FittedScaler | None = None,
+    ):
+        """Per-residue statistics and dmax.
+
+        Statistics (mean, SD, min, max) are always in raw units: curvature and torsion,
+        plus any other configured feature. dmax and the ``<feature>_dmax_*`` columns use
+        the transformed and scaled features. ``scaler`` defaults to one fitted on ``df``.
+        """
         import pandas as pd
 
+        from flexgeo2.features import feature_matrix, fit_scaler
+
         dmax_outlier_fraction = self._validate_dmax_outlier_fraction(dmax_outlier_fraction)
+        features = features if features is not None else FeatureConfig()
+        names = list(features.names)
+        if scaler is None:
+            scaler = fit_scaler(df, features)
+
+        statistics = {}
+        for column in statistics_features(names):
+            statistics[f"{column}_mean"] = (column, "mean")
+            statistics[f"{column}_std"] = (column, "std")
+            statistics[f"{column}_min"] = (column, "min")
+            statistics[f"{column}_max"] = (column, "max")
         grouped = (
             df.groupby(["chain", "order", "name", "residue_label"], dropna=False)
-            .agg(
-                curvature_mean=("curvature", "mean"),
-                curvature_std=("curvature", "std"),
-                curvature_min=("curvature", "min"),
-                curvature_max=("curvature", "max"),
-                torsion_mean=("torsion", "mean"),
-                torsion_std=("torsion", "std"),
-                torsion_min=("torsion", "min"),
-                torsion_max=("torsion", "max"),
-                models=("model", "nunique"),
-            )
+            .agg(**statistics, models=("model", "nunique"))
             .reset_index()
             .sort_values(["chain", "order"])
         )
         # One defined value has no spread: SD 0. A residue whose values are all undefined
         # (Melodia >= 0.1.9 at chain ends) keeps NaN statistics, so it is not mistaken for
         # a rigid residue.
-        for column in ("curvature", "torsion"):
+        for column in statistics_features(names):
             defined = grouped[f"{column}_mean"].notna()
             grouped.loc[defined, f"{column}_std"] = grouped.loc[defined, f"{column}_std"].fillna(
                 0.0
             )
 
+        # dmax: per feature, the extremes left after trimming sparse histogram bins (each
+        # feature's undefined values left out), then the diagonal of that box. A feature
+        # with no defined value at a residue makes its dmax undefined.
+        scaled = feature_matrix(df, features, scaler)
         dmax_rows = []
         for (chain, order, name, residue_label), residue_df in df.groupby(
             ["chain", "order", "name", "residue_label"], dropna=False
         ):
-            curvature_min, curvature_max, curvature_bin_width = self._compute_dmax_axis_extremes(
-                residue_df["curvature"],
-                dmax_outlier_fraction=dmax_outlier_fraction,
-            )
-            torsion_min, torsion_max, torsion_bin_width = self._compute_dmax_axis_extremes(
-                residue_df["torsion"],
-                dmax_outlier_fraction=dmax_outlier_fraction,
-            )
+            residue_features = scaled.loc[residue_df.index]
+            extremes = {}
+            bin_widths = {}
+            for feature in names:
+                low, high, bin_width = self._compute_dmax_axis_extremes(
+                    residue_features[feature],
+                    dmax_outlier_fraction=dmax_outlier_fraction,
+                )
+                extremes[f"{feature}_dmax_min"] = low
+                extremes[f"{feature}_dmax_max"] = high
+                bin_widths[f"{feature}_dmax_bin_width"] = bin_width
             dmax_rows.append(
                 {
                     "chain": chain,
                     "order": order,
                     "name": name,
                     "residue_label": residue_label,
-                    "curvature_dmax_min": curvature_min,
-                    "curvature_dmax_max": curvature_max,
-                    "torsion_dmax_min": torsion_min,
-                    "torsion_dmax_max": torsion_max,
-                    "curvature_dmax_bin_width": curvature_bin_width,
-                    "torsion_dmax_bin_width": torsion_bin_width,
+                    **extremes,
+                    **bin_widths,
                     "dmax": math.sqrt(
-                        (curvature_min - curvature_max) ** 2 + (torsion_min - torsion_max) ** 2
+                        sum(
+                            (extremes[f"{feature}_dmax_min"] - extremes[f"{feature}_dmax_max"]) ** 2
+                            for feature in names
+                        )
                     ),
                 }
             )
@@ -264,15 +310,16 @@ class GeometryService:
         )
 
     @staticmethod
-    def undefined_residues(raw_df):
-        """Residues with non-finite curvature or torsion in at least one model.
+    def undefined_residues(raw_df, features=DEFAULT_FEATURES):
+        """Residues with a non-finite value of any of ``features`` in at least one model.
 
-        Melodia (>= 0.1.9) leaves both undefined at the first and last residue of each
-        chain. Returns one row per such residue with ``undefined_models`` and ``models``.
+        Melodia (>= 0.1.9) leaves curvature and torsion undefined at the first and last
+        residue of each chain, and writhing at the first and last two. Returns one row per
+        such residue with ``undefined_models`` and ``models``.
         """
         import numpy as np
 
-        undefined = ~np.isfinite(raw_df[["curvature", "torsion"]].to_numpy(dtype=float)).all(axis=1)
+        undefined = ~np.isfinite(raw_df[list(features)].to_numpy(dtype=float)).all(axis=1)
         counts = (
             raw_df.assign(undefined=undefined)
             .groupby(["chain", "order", "residue_label"], dropna=False)
