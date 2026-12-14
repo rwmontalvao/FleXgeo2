@@ -63,6 +63,8 @@ RESIDUE_COLUMNS = [
     "pairs_tested",
     "significant_partners",
     "max_ami",
+    "long_range_partners",
+    "long_range_max_ami",
     "module",
 ]
 MODULE_COLUMNS = ["module", "size", "residues"]
@@ -302,7 +304,7 @@ def residue_coupling(
     )
 
     modules = coupled_modules(pairs, informative)
-    residues = _residue_statistics(residues, pairs, modules)
+    residues = _residue_statistics(residues, pairs, modules, min_separation)
     return residues, pairs[PAIR_COLUMNS], modules, n_used
 
 
@@ -336,9 +338,13 @@ def coupled_modules(pairs_df, nodes: list[str]):
     ).astype({"module": int, "size": int})
 
 
-def _residue_statistics(residues, pairs, modules):
+def _residue_statistics(residues, pairs, modules, min_separation: int):
     """Add the per-residue pair counts, strongest AMI and module; empty (<NA>) for
-    uninformative residues, which were not assessed."""
+    uninformative residues, which were not assessed.
+
+    The long-range columns count only significant partners at least ``min_separation``
+    apart or in another chain: what the coupling figure's per-residue panel shows.
+    """
     import numpy as np
     import pandas as pd
 
@@ -353,6 +359,13 @@ def _residue_statistics(residues, pairs, modules):
     n_tested = grouped.size()
     n_significant = grouped["significant"].sum()
     max_ami = grouped["ami"].max()
+    separation = tested["separation"]
+    far = (separation.isna() | (separation.fillna(0) >= min_separation)).to_numpy(dtype=bool)
+    long_range = tested[far & tested["significant"].fillna(False).to_numpy(dtype=bool)]
+    long_range_keys = pd.concat([long_range["residue_i"], long_range["residue_j"]])
+    long_range_amis = pd.concat([long_range["ami"], long_range["ami"]])
+    n_long_range = long_range_keys.value_counts()
+    long_range_max = long_range_amis.groupby(long_range_keys.to_numpy()).max()
     module_of = {
         key: int(row.module) for row in modules.itertuples() for key in row.residues.split(", ")
     }
@@ -377,6 +390,16 @@ def _residue_statistics(residues, pairs, modules):
             dtype="Int64",
         ),
         max_ami=keys.map(max_ami).astype(float).where(informative, np.nan),
+        # 0 partners when pairs were tested and none is long-range and significant; the
+        # AMI is then empty: there is no such partner.
+        long_range_partners=pd.array(
+            [
+                int(n_long_range.get(key, 0)) if flag else pd.NA
+                for key, flag in zip(keys, informative & has_tests, strict=True)
+            ],
+            dtype="Int64",
+        ),
+        long_range_max_ami=keys.map(long_range_max).astype(float).where(informative, np.nan),
         module=pd.array(keys.map(module_of), dtype="Int64"),
     )
     return residues[RESIDUE_COLUMNS]

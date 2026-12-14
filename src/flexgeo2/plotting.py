@@ -856,16 +856,13 @@ class CouplingMatrixPlotter:
                 fontsize=10,
             )
 
-        # Per residue: strongest significant partner, number of significant partners.
-        significant = coupling.significant_df
-        best = dict.fromkeys(coupling.informative, 0.0)
-        partners = dict.fromkeys(coupling.informative, 0)
-        for key_i, key_j, ami in zip(
-            significant["residue_i"], significant["residue_j"], significant["ami"], strict=True
-        ):
-            for key in (key_i, key_j):
-                best[key] = max(best[key], float(ami))
-                partners[key] += 1
+        # Per residue: strongest long-range significant partner and the number of them,
+        # as in coupling/residues.csv (neighbours are coupled trivially).
+        min_separation = coupling.config.coupling_min_separation
+        best = residues["long_range_max_ami"].to_numpy(dtype=float)
+        partners = (
+            residues["long_range_partners"].astype("Float64").to_numpy(dtype=float, na_value=np.nan)
+        )
         x = np.arange(n)
         informative = residues["informative"].to_numpy(dtype=bool)
         if (~informative).any():
@@ -874,12 +871,14 @@ class CouplingMatrixPlotter:
             )
         profile_axis.bar(
             x[informative],
-            [best[key] for key in np.array(keys)[informative]],
+            np.nan_to_num(best[informative], nan=0.0),
             width=residue_bar_width(n),
             color="0.35",
         )
         profile_axis.set(
-            ylabel="Max AMI to a significant partner", ylim=(0, 1.05), xlim=(-0.5, n - 0.5)
+            ylabel=f"Max AMI, long-range significant partners (|i−j| ≥ {min_separation})",
+            ylim=(0, 1.05),
+            xlim=(-0.5, n - 0.5),
         )
         profile_axis.set_title("Per-residue coupling", fontsize=11)
         profile_axis.set_xticks(ticks, [keys[t] for t in ticks], rotation=90, fontsize=7)
@@ -887,12 +886,12 @@ class CouplingMatrixPlotter:
         twin = profile_axis.twinx()
         twin.plot(
             x[informative],
-            [partners[key] for key in np.array(keys)[informative]],
+            partners[informative],
             "o",
             markersize=3,
             color=SIGNIFICANT_COLOR,
         )
-        twin.set_ylabel("Significant partners", color=SIGNIFICANT_COLOR)
+        twin.set_ylabel("Long-range significant partners", color=SIGNIFICANT_COLOR)
         twin.set_ylim(bottom=0)
         twin.grid(False)
         twin.yaxis.get_major_locator().set_params(integer=True)

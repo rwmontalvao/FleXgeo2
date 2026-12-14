@@ -127,8 +127,9 @@ _MATRIX = (
     "Residue coupling. Left: the adjusted mutual information (AMI) between the cluster "
     "labels of every pair of residues, with significant pairs (squares) and module edges "
     "(crosses) marked; grey residues have fewer than 2 clusters and were not assessed. "
-    "Right: per residue, the largest AMI to a significant partner (bars) and the number "
-    "of significant partners (dots)."
+    "Right: per residue, the largest AMI to a long-range significant partner, at least "
+    "coupling_min_separation apart or in another chain (bars), and the number of such "
+    "partners (dots), as in the long_range_* columns of coupling/residues.csv."
 )
 _COUPLING_PAIR = {
     "residue_i": "First residue of the pair, as chain:residue number (e.g. A:45).",
@@ -416,9 +417,13 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
             "pairs_tested": "Pairs with this residue that were tested.",
             "significant_partners": "Residues significantly coupled to this one, at any "
             "separation (empty when no pair was tested).",
-            "max_ami": "Largest AMI over all tested partners, significant or not (the "
-            "figure's profile shows only significant partners); empty when no pair was "
-            "tested.",
+            "max_ami": "Largest AMI over all tested partners, significant or not, at any "
+            "separation; empty when no pair was tested.",
+            "long_range_partners": "Residues significantly coupled to this one that are at "
+            "least coupling_min_separation apart or in another chain (empty when no pair "
+            "was tested). Shown in coupling/matrix.",
+            "long_range_max_ami": "Largest AMI over those long-range significant partners "
+            "(empty when there is none). Shown in coupling/matrix.",
             "module": "Module the residue belongs to (empty when it is in none).",
         },
     ),

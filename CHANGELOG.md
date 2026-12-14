@@ -189,11 +189,12 @@ model numbers, so results and scripts written for it need updating: see
     are left out of the FDR correction. With fewer than 2 informative residues the result
     is empty, with a note in README.md.
   - New outputs in `coupling/`: `pairs.csv`, `modules.csv`, `residues.csv` and
-    `matrix.png` (AMI heatmap and per-residue profile). README.md lists the modules, the
-    strongest long-range pairs, the uninformative residues and the permutations used
-    (and says when a short ensemble allowed fewer circular shifts than requested); the
-    terminal summary has one line; `run.json` records the settings and counts under
-    `coupling`.
+    `matrix.png` (AMI heatmap, and per residue the strongest long-range significant
+    partner and their number, as in the `long_range_partners` and `long_range_max_ami`
+    columns of `residues.csv`). README.md lists the modules, the strongest long-range
+    pairs, the uninformative residues and the permutations used (and says when a short
+    ensemble allowed fewer circular shifts than requested); the terminal summary has one
+    line; `run.json` records the settings and counts under `coupling`.
   - `run.json` now also records the scikit-learn version (the AMI comes from it), next
     to SciPy's.
   - New module `flexgeo2.coupling`, `ClusteringService.couple_residues`,

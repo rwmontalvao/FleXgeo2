@@ -153,7 +153,7 @@ def test_coupling_files(independent) -> None:
     assert len(pairs) == 6
     # Uninformative residues: empty cells, never 0 or False.
     residues_csv = (output_dir / "coupling" / "residues.csv").read_text().splitlines()
-    assert residues_csv[1] == ("A,1,ALA,ALA1,A:1,0,False,undefined geometry in every model,,,,")
+    assert residues_csv[1] == ("A,1,ALA,ALA1,A:1,0,False,undefined geometry in every model,,,,,,")
     modules = pd.read_csv(output_dir / "coupling" / "modules.csv")
     assert modules.empty and modules.columns.tolist() == ["module", "size", "residues"]
 
@@ -243,3 +243,38 @@ def test_plot_coupling_for_library_users(coupled) -> None:
     no_coupling = FlexGeo2App().run(AnalysisConfig(pdb_file=COUPLED))
     with pytest.raises(ValueError, match="needs a run with residue coupling"):
         no_coupling.plot_coupling()
+
+
+def test_long_range_columns_and_figure_agree(coupled, independent) -> None:
+    # The figure's per-residue panel shows long-range significant partners only: the
+    # neighbours 8-9 and 22-23 (AMI 1.0, separation 1) do not count.
+    residues = coupled.coupling.residues_df.set_index("residue")
+    switches = [*SWITCH_1, *SWITCH_2]
+    assert residues.loc[switches, "long_range_max_ami"].round(3).tolist() == [0.647] * 4
+    assert residues.loc[switches, "long_range_partners"].tolist() == [2] * 4
+    # max_ami stays over all tested partners.
+    assert residues.loc[switches, "max_ami"].tolist() == pytest.approx([1.0] * 4)
+    # Informative, tested, but no long-range partner: 0 partners and no AMI.
+    assert residues.loc["A:2", "long_range_partners"] == 0
+    assert pd.isna(residues.loc["A:2", "long_range_max_ami"])
+    assert pd.isna(residues.loc["A:1", "long_range_partners"])
+    independent_residues = independent.coupling.residues_df.set_index("residue")
+    assert independent_residues.loc[switches, "long_range_partners"].tolist() == [0] * 4
+
+    import matplotlib.pyplot as plt
+
+    fig = coupled.plot_coupling()
+    profile, twin = fig.axes[1], fig.axes[3]
+    assert profile.get_ylabel() == "Max AMI, long-range significant partners (|i−j| ≥ 4)"
+    keys = coupled.coupling.residues_df["residue"].tolist()
+    informative = coupled.coupling.informative
+    # The last bar container holds one bar per informative residue, in sequence order.
+    heights = dict(
+        zip(informative, (bar.get_height() for bar in profile.containers[-1]), strict=True)
+    )
+    assert [round(heights[key], 3) for key in switches] == [0.647] * 4
+    assert heights["A:2"] == 0.0
+    x, y = twin.lines[0].get_data()
+    partners = {keys[int(position)]: count for position, count in zip(x, y, strict=True)}
+    assert [partners[key] for key in switches] == [2] * 4
+    plt.close(fig)
