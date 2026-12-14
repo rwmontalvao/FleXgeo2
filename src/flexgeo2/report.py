@@ -13,11 +13,27 @@ from importlib import metadata
 from pathlib import Path
 
 from flexgeo2.clustering import clustering_parameters
-from flexgeo2.config import DEFAULT_FEATURES, MAX_CHAINS_PER_FIGURE, PLOT_FORMATS, FeatureConfig
+from flexgeo2.config import (
+    DEFAULT_FEATURES,
+    FEATURE_NAMES,
+    MAX_CHAINS_PER_FIGURE,
+    PLOT_FORMATS,
+    FeatureConfig,
+)
 from flexgeo2.geometry import GeometryService
 from flexgeo2.models import AnalysisResult
+from flexgeo2.selection import format_models
 
-PACKAGES = ("FleXgeo2", "melodia-py", "biopython", "numpy", "pandas", "hdbscan", "matplotlib")
+PACKAGES = (
+    "FleXgeo2",
+    "melodia-py",
+    "biopython",
+    "numpy",
+    "pandas",
+    "scipy",
+    "hdbscan",
+    "matplotlib",
+)
 
 _RESIDUE = {
     "chain": "Chain identifier.",
@@ -85,8 +101,9 @@ class OutputFile:
 _OVERVIEW = (
     "Per-residue results along the sequence, one panel each: curvature and torsion "
     "(ensemble mean +/- standard deviation, with individual model traces), dmax, and, "
-    "when those analyses ran, clusters per residue and the mean distance to the "
-    "reference (+/- standard deviation)."
+    "when those analyses ran, clusters per residue, the mean distance to the "
+    "reference (+/- standard deviation) and the energy distance to ensemble B (red: "
+    "changed residues)."
 )
 _HEATMAP = (
     "Distance to the reference for every residue (x) and model (y), laid out like "
@@ -99,6 +116,15 @@ _CLUSTER_MAP = (
     "the number of clusters per residue. Labels are assigned independently at each "
     "residue, so cluster 0 at one residue is unrelated to cluster 0 at another."
 )
+_PROFILE = (
+    "Ensemble comparison along the sequence, per chain: the energy distance between "
+    "ensembles A and B (changed residues in red), -log10 of the q-value with the FDR "
+    "threshold as a dotted line, and the 1D Wasserstein distance of each feature (scaled "
+    "units; white where the residue was not tested)."
+)
+_COMPARISON_FEATURES = {
+    f"{name}_{stat}": name for name in FEATURE_NAMES for stat in ("wasserstein", "mean_shift")
+}
 _PER_CHAIN = (
     f" One file per chain: with more than {MAX_CHAINS_PER_FIGURE} chains, a single figure "
     "for all of them would be too tall to read."
@@ -275,6 +301,51 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
         },
     ),
     OutputFile(
+        "comparison/residues.csv",
+        "comparison/residues.csv",
+        "Ensemble A against ensemble B, per residue: energy distance between the two "
+        "ensembles' feature distributions (transformed and scaled with a scaler fitted on "
+        "both ensembles pooled), block permutation p-value and Benjamini-Hochberg q-value. "
+        "Residues are matched on chain and residue number. Untested residues have empty "
+        "statistics.",
+        {
+            **_RESIDUE,
+            "name": "Residue name in ensemble A (in B when the residue is only in B).",
+            "name_b": "Residue name in ensemble B (empty when the residue is only in A); "
+            "differs from name at mutated positions.",
+            "residue_label": "Residue name and number, e.g. ALA45 (name as in ensemble A).",
+            "n_a": "Models of ensemble A with every feature defined at this residue (the "
+            "models compared).",
+            "n_b": "Models of ensemble B with every feature defined at this residue.",
+            "tested": "Whether the residue was tested. Residues in only one ensemble, or "
+            "with fewer than 2 defined models in either, are not.",
+            "untested_reason": "Why the residue was not tested (empty when tested).",
+            "energy_distance": "Energy distance (V-statistic) between the A and B models in "
+            "feature space: 0 for identical distributions, larger for larger differences "
+            "in location, spread or shape.",
+            "p_value": "Block permutation p-value, (1 + #{E_perm >= E_obs}) / (1 + "
+            "n_permutations); the smallest possible value is 1 / (1 + n_permutations).",
+            "q_value": "Benjamini-Hochberg adjusted p-value over the tested residues.",
+            "significant": "Whether the residue changed: q_value below fdr_alpha (see "
+            "run.json). Empty for untested residues: not assessed, which is not the same "
+            "as unchanged.",
+            **{
+                f"{name}_wasserstein": f"1D Wasserstein distance between the A and B "
+                f"distributions of {name} (scaled units)."
+                for name in FEATURE_NAMES
+            },
+            **{
+                f"{name}_mean_shift": f"Mean {name} of B minus mean {name} of A (scaled units)."
+                for name in FEATURE_NAMES
+            },
+        },
+        only_with=_COMPARISON_FEATURES,
+    ),
+    OutputFile("comparison/profile.{ext}", "comparison/profile.{ext}", _PROFILE),
+    OutputFile(
+        "comparison/profile_*.{ext}", "comparison/profile_<chain>.{ext}", _PROFILE + _PER_CHAIN
+    ),
+    OutputFile(
         "residue_plots/*.{ext}",
         "residue_plots/<chain>_<residue number>_<name>.{ext}",
         "Curvature vs torsion of each residue chosen with --plot-residues, one point per "
@@ -394,12 +465,35 @@ def build_manifest(result: AnalysisResult, output_dir: Path, created: datetime) 
         "scaler": result.scaler.to_dict() if result.scaler is not None else None,
         # The HDBSCAN settings actually used, with defaults filled in.
         "hdbscan": _hdbscan_settings(result),
+        "comparison": _comparison_manifest(result),
         "environment": {
             "python": sys.version.split()[0],
             "platform": platform.platform(),
             "packages": package_versions(),
         },
         "outputs": written_files(output_dir),
+    }
+
+
+def _comparison_manifest(result: AnalysisResult) -> dict | None:
+    comparison = result.comparison
+    if comparison is None:
+        return None
+    compare_pdb = comparison.config.pdb_file
+    residues = comparison.residues_df
+    return {
+        "ensemble_a": {"label": comparison.label_a, "models": comparison.models_a},
+        "ensemble_b": {
+            "label": comparison.label_b,
+            "models": comparison.models_b,
+            "pdb_file": str(Path(compare_pdb).resolve()) if compare_pdb else None,
+            "sha256": sha256(Path(compare_pdb).resolve()) if compare_pdb else None,
+        },
+        "residues_tested": comparison.n_tested,
+        "residues_not_tested": len(comparison.untested_df),
+        "residues_changed": int(residues["significant"].sum(skipna=True)),
+        # Fitted on both ensembles pooled (transformed units).
+        "scaler": comparison.scaler.to_dict(),
     }
 
 
@@ -468,8 +562,15 @@ def _analyses(result: AnalysisResult) -> list[str]:
     features = _features(result)
     if not features.is_default:
         lines.append(f"- {_feature_settings(features)}")
+    if config is not None and config.models is not None:
+        lines.append(
+            f"- Models analysed: {format_models(result.raw_df['model'].unique())} "
+            "(chosen with --models)."
+        )
     if result.distance_result is not None:
         lines.append(f"- Distance to reference: {result.distance_result.reference_label}.")
+    if result.comparison is not None:
+        lines.append(f"- {_comparison_settings(result)}")
     settings = _hdbscan_settings(result)
     hdbscan = (
         f" (HDBSCAN, min_cluster_size {settings['min_cluster_size']}, "
@@ -485,6 +586,26 @@ def _analyses(result: AnalysisResult) -> list[str]:
     if config is not None and config.output.plot_residues:
         lines.append(f"- Residue plots for {', '.join(config.output.plot_residues)}.")
     return lines
+
+
+def _comparison_settings(result: AnalysisResult) -> str:
+    """README sentence describing the ensemble comparison and its settings."""
+    comparison = result.comparison
+    settings = comparison.config
+    features = _features(result)
+    scaling = (
+        "no scaling"
+        if features.scaling == "none"
+        else f"{features.scaling} scaling fitted on both ensembles pooled"
+    )
+    return (
+        f"Ensemble comparison: A = {comparison.label_a} ({len(comparison.models_a)} models) "
+        f"vs B = {comparison.label_b} ({len(comparison.models_b)} models). Energy distance "
+        f"per residue over {', '.join(features.names)} ({scaling}); block permutation test "
+        f"with {settings.n_permutations} permutations, block size {settings.block_size}, "
+        f"seed {settings.seed}; Benjamini-Hochberg FDR over the tested residues, changed "
+        f"when q < {settings.fdr_alpha:g}."
+    )
 
 
 def _feature_settings(features: FeatureConfig) -> str:
@@ -581,6 +702,9 @@ def _key_results(result: AnalysisResult, top: int = 5) -> list[str]:
             f"`clusters/{_figure_name(result, 'clusters')}`."
         )
 
+    if result.comparison is not None:
+        lines += ["", "### Ensemble comparison (A vs B)", "", *_comparison_results(result)]
+
     if result.residue_range_clustering is not None:
         ranges = result.residue_range_clustering.summary_df
         lines += ["", "### Residue-range clustering", ""]
@@ -598,6 +722,43 @@ def _key_results(result: AnalysisResult, top: int = 5) -> list[str]:
         )
         if not _all_noise_ranges(result).empty:
             lines += ["", ALL_NOISE_HINT]
+    return lines
+
+
+def _comparison_results(result: AnalysisResult, top: int = 10) -> list[str]:
+    comparison = result.comparison
+    settings = comparison.config
+    changed = comparison.significant_df
+    lines = [
+        f"- A: {comparison.label_a}; B: {comparison.label_b}.",
+        f"- {len(changed)} of {comparison.n_tested} tested residues changed "
+        f"(q < {settings.fdr_alpha:g}).",
+    ]
+    if not changed.empty:
+        lines += ["", f"Changed residues, largest energy distance first (top {top}):", ""]
+        lines += _table(
+            ["Residue", "Energy distance", "q-value"],
+            [
+                [_residue(row), f"{row['energy_distance']:.3f}", f"{row['q_value']:.3g}"]
+                for _, row in changed.head(top).iterrows()
+            ],
+        )
+        if len(changed) > top:
+            lines.append(f"\n...and {len(changed) - top} more in `comparison/residues.csv`.")
+        lines.append("")
+    untested = comparison.untested_df
+    if not untested.empty:
+        shown = ", ".join(
+            f"{_residue(row)} ({row['untested_reason']})" for _, row in untested.head(10).iterrows()
+        )
+        more = f", and {len(untested) - 10} more" if len(untested) > 10 else ""
+        lines.append(f"- Not tested: {shown}{more}.")
+    smallest = 1 / (1 + settings.n_permutations)
+    lines.append(
+        f"- Permutations: {settings.n_permutations} (smallest possible p-value "
+        f"{smallest:.2g}), block size {settings.block_size}, seed {settings.seed}."
+    )
+    lines.append(f"- Profile: `comparison/{_figure_name(result, 'profile')}`.")
     return lines
 
 
@@ -692,6 +853,14 @@ def render_terminal_summary(result: AnalysisResult, top: int = 3) -> str:
         lines.append(
             f"Per-residue clustering: {n_split} of {n_total} residues split into two or more "
             "clusters"
+        )
+    if result.comparison is not None:
+        comparison = result.comparison
+        changed = comparison.significant_df
+        shown = f": {residues(changed.head(top), 'energy_distance')}" if not changed.empty else ""
+        lines.append(
+            f"Ensemble comparison (A vs B): {len(changed)} of {comparison.n_tested} tested "
+            f"residues changed (q < {comparison.config.fdr_alpha:g}){shown}"
         )
     if result.residue_range_clustering is not None:
         for _, row in result.residue_range_clustering.summary_df.iterrows():

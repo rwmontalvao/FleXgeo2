@@ -1,4 +1,5 @@
-"""Residue selections such as ``45``, ``45-50``, ``A:45`` or ``A:45-50``."""
+"""Residue selections such as ``45``, ``45-50``, ``A:45`` or ``A:45-50``, and model
+selections such as ``1-20`` or ``1,5,10-12``."""
 
 from __future__ import annotations
 
@@ -7,6 +8,8 @@ from dataclasses import dataclass, field
 
 # Optional "CHAIN:" prefix, then a residue number or START-END; numbers may be negative.
 _SELECTION = re.compile(r"^(?:(?P<chain>[^:\s]+):)?(?P<start>-?\d+)(?:-(?P<end>-?\d+))?$")
+# The same syntax without a chain, for PDB MODEL serial numbers (never negative).
+_MODELS = re.compile(r"^(?P<start>\d+)(?:-(?P<end>\d+))?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,3 +85,49 @@ def select_residues(
             )
         chosen |= found
     return sorted(chosen)
+
+
+def parse_model_selections(texts) -> list[int]:
+    """MODEL serial numbers chosen by ``texts``, sorted and without repeats.
+
+    Each text is a number or a START-END range, and may hold several separated by
+    commas: ``["1-20"]``, ``["1,5,10-12"]``. Integers are accepted too.
+    """
+    if isinstance(texts, str | int):
+        texts = [texts]
+    models: set[int] = set()
+    for text in texts:
+        for item in (part.strip() for part in str(text).split(",")):
+            if not item:
+                continue
+            match = _MODELS.match(item)
+            if match is None:
+                raise ValueError(
+                    f"Invalid model selection '{item}'. Use MODEL numbers or ranges, "
+                    "e.g. 1-20 or 1,5,10-12."
+                )
+            start = int(match["start"])
+            end = int(match["end"]) if match["end"] is not None else start
+            if end < start:
+                raise ValueError(
+                    f"Invalid model selection '{item}': the range ends before it starts."
+                )
+            models.update(range(start, end + 1))
+    if not models:
+        raise ValueError("The model selection is empty; give MODEL numbers, e.g. 1-20.")
+    return sorted(models)
+
+
+def format_models(models) -> str:
+    """Compact text for sorted MODEL numbers: ``[1, 2, 3, 7]`` gives ``"1-3, 7"``."""
+    numbers = sorted(int(model) for model in models)
+    runs: list[str] = []
+    start = previous = None
+    for number in [*numbers, None]:
+        if number is not None and previous is not None and number == previous + 1:
+            previous = number
+            continue
+        if start is not None:
+            runs.append(str(start) if start == previous else f"{start}-{previous}")
+        start = previous = number
+    return ", ".join(runs)

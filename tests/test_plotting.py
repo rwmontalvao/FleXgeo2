@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from itertools import pairwise
 
 import matplotlib.pyplot as plt
@@ -14,6 +15,7 @@ from flexgeo2.plotting import (
     NOISE_COLOR,
     OTHER_CLUSTERS_COLOR,
     ClusterMapPlotter,
+    ComparisonProfilePlotter,
     DistanceHeatmapPlotter,
     OverviewPlotter,
     ResiduePlotter,
@@ -890,3 +892,55 @@ def test_residue_plot_without_clusters_or_reference_has_one_group_and_no_legend(
         assert axis.get_legend() is None
     finally:
         plt.close(fig)
+
+
+def _comparison_rows(chain: str, orders, tested=True, significant=()):
+    rows = []
+    for index, order in enumerate(orders):
+        is_tested = tested if isinstance(tested, bool) else order in tested
+        rows.append(
+            {
+                "chain": chain,
+                "order": order,
+                "tested": is_tested,
+                "energy_distance": 0.1 * (index + 1) if is_tested else np.nan,
+                "q_value": 0.01 if order in significant else (0.5 if is_tested else np.nan),
+                "significant": (order in significant) if is_tested else pd.NA,
+                "curvature_wasserstein": 0.2 if is_tested else np.nan,
+                "torsion_wasserstein": 0.3 if is_tested else np.nan,
+            }
+        )
+    return pd.DataFrame(rows).astype({"significant": "boolean"})
+
+
+def test_comparison_profile_has_three_panels_per_chain_and_keeps_numbering_gaps() -> None:
+    residues = pd.concat(
+        [
+            _comparison_rows("A", [1, 2, 3, 7, 8], tested={2, 3, 7}, significant={7}),
+            _comparison_rows("B", [1, 2, 3], tested=False),  # nothing testable
+        ],
+        ignore_index=True,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        figure = ComparisonProfilePlotter().render(
+            residues, features=("curvature", "torsion"), fdr_alpha=0.05, title="A vs B"
+        )
+
+    # Three panels and a colour bar per chain.
+    assert len(figure.axes) == 8
+    strip = figure.axes[2].images[0].get_array()
+    # Residues 1-8 of chain A: one column each, empty where absent or untested.
+    assert strip.shape == (2, 8)
+    assert strip.mask[:, [0, 3, 4, 5, 7]].all() and not strip.mask[:, [1, 2, 6]].any()
+    assert figure.axes[0].get_legend() is not None  # residue 7 is marked
+    assert figure.axes[4].get_legend() is None  # chain B: nothing significant
+    plt.close(figure)
+
+
+def test_comparison_profile_plot_writes_a_file(tmp_path) -> None:
+    path = tmp_path / "profile.svg"
+    ComparisonProfilePlotter().plot(
+        _comparison_rows("A", range(1, 6)), path, ("curvature", "torsion"), 0.05, "A vs B"
+    )
+    assert path.is_file()

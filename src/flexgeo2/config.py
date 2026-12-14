@@ -56,6 +56,28 @@ class ReferenceConfig:
 
 
 @dataclass(slots=True)
+class ComparisonConfig:
+    """Ensemble-vs-ensemble comparison: is each residue's feature distribution different
+    in ensemble B? See ``flexgeo2.comparison`` for the test.
+
+    Ensemble A is the input file (the models chosen with ``AnalysisConfig.models``).
+    Ensemble B is ``pdb_file``, or the input file when it is None, restricted to
+    ``models``; give at least one of the two.
+    """
+
+    pdb_file: PathLike | None = None
+    # MODEL serial numbers or ranges of ensemble B, e.g. ["21-40"]; None means all.
+    models: list[str] | None = None
+    n_permutations: int = 999
+    # Consecutive models permuted together; 1 for independent models (NMR), at least the
+    # autocorrelation time in frames for MD.
+    block_size: int = 1
+    # A residue has changed when its Benjamini-Hochberg q-value is below fdr_alpha.
+    fdr_alpha: float = 0.05
+    seed: int = 0
+
+
+@dataclass(slots=True)
 class ClusteringConfig:
     """Clustering options for per-residue and residue-range analysis."""
 
@@ -98,3 +120,7 @@ class AnalysisConfig:
     reference: ReferenceConfig | None = None
     clustering: ClusteringConfig = field(default_factory=ClusteringConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
+    # MODEL serial numbers or ranges of the input to analyse (ensemble A), e.g. ["1-20"];
+    # None means all. Applies to the whole run.
+    models: list[str] | None = None
+    comparison: ComparisonConfig | None = None

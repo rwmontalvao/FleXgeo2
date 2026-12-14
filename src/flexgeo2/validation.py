@@ -7,21 +7,37 @@ import warnings
 from pathlib import Path
 
 from flexgeo2.clustering import ClusteringService
+from flexgeo2.comparison import MIN_BLOCKS, n_blocks
 from flexgeo2.config import (
     FEATURE_NAMES,
     PLOT_FORMATS,
     SCALINGS,
     TORSION_TRANSFORMS,
     AnalysisConfig,
+    ComparisonConfig,
     FeatureConfig,
 )
 from flexgeo2.geometry import GeometryService, StructureInfo
 from flexgeo2.outputs import check_output_dir
-from flexgeo2.selection import parse_residue_selections, select_residues
+from flexgeo2.selection import (
+    format_models,
+    parse_model_selections,
+    parse_residue_selections,
+    select_residues,
+)
 
 
 class UnscaledFeaturesWarning(UserWarning):
     """More than two features are combined without scaling."""
+
+
+class OverlappingEnsemblesWarning(UserWarning):
+    """The two compared ensembles, from the same file, share some models."""
+
+
+# The smallest number of permutations accepted: with fewer, the smallest possible
+# p-value, 1 / (1 + n_permutations), is above 0.01.
+MIN_PERMUTATIONS = 99
 
 
 # Why some Melodia descriptors cannot be features.
@@ -125,7 +141,43 @@ def validate_config(config: AnalysisConfig) -> None:
             "Distance matrices need a reference (--reference-model or --reference-pdb)."
         )
 
+    if config.models is not None:
+        parse_model_selections(config.models)
+    if config.comparison is not None:
+        validate_comparison(config.comparison)
+
     check_output_dir(config.output)
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_comparison(comparison: ComparisonConfig) -> None:
+    """Check the comparison options that do not depend on the structures."""
+    if comparison.pdb_file is None and comparison.models is None:
+        raise ValueError(
+            "The ensemble comparison needs a second ensemble: another PDB file "
+            "(--compare-pdb) and/or models of the input (--compare-models)."
+        )
+    if comparison.pdb_file is not None:
+        compare_pdb = Path(comparison.pdb_file).resolve()
+        if not compare_pdb.is_file():
+            raise FileNotFoundError(f"Comparison PDB file not found: {compare_pdb}")
+    if comparison.models is not None:
+        parse_model_selections(comparison.models)
+    if not _is_int(comparison.n_permutations) or comparison.n_permutations < MIN_PERMUTATIONS:
+        raise ValueError(f"n_permutations must be an integer of at least {MIN_PERMUTATIONS}.")
+    if not _is_int(comparison.block_size) or comparison.block_size < 1:
+        raise ValueError("block_size must be a positive integer.")
+    try:
+        alpha = float(comparison.fdr_alpha)
+    except (TypeError, ValueError):
+        alpha = math.nan
+    if not (0.0 < alpha < 1.0):
+        raise ValueError("fdr_alpha must be a number between 0 and 1 (exclusive).")
+    if not _is_int(comparison.seed) or comparison.seed < 0:
+        raise ValueError("seed must be a non-negative integer.")
 
 
 def _check_model(model_id: str, info: StructureInfo, source: str) -> None:
@@ -143,12 +195,103 @@ def _format_ids(ids: list[str], limit: int = 20) -> str:
     return f"{', '.join(ids[:limit])}, ... ({len(ids)} total)"
 
 
+def _check_models(models: list[int], info: StructureInfo, source: str) -> None:
+    missing = sorted(set(models) - set(info.model_ids))
+    if missing:
+        raise ValueError(
+            f"Model(s) {format_models(missing)} not found in {source}. "
+            f"Available models: {format_models(info.model_ids)}"
+        )
+
+
+def same_file(first, second) -> bool:
+    return Path(first).resolve() == Path(second).resolve()
+
+
+def comparison_models(
+    config: AnalysisConfig, info: StructureInfo, comparison_info: StructureInfo | None
+) -> tuple[list[int], list[int]]:
+    """MODEL numbers of ensembles A and B (all models where none were chosen)."""
+    models_a = (
+        parse_model_selections(config.models) if config.models is not None else info.model_ids
+    )
+    comparison = config.comparison
+    info_b = comparison_info if comparison_info is not None else info
+    models_b = (
+        parse_model_selections(comparison.models)
+        if comparison.models is not None
+        else info_b.model_ids
+    )
+    return list(models_a), list(models_b)
+
+
+def _validate_comparison_against_structure(
+    config: AnalysisConfig,
+    info: StructureInfo,
+    comparison_info: StructureInfo | None,
+    selected_chains: list[str],
+) -> None:
+    comparison = config.comparison
+    from_input = comparison.pdb_file is None or same_file(comparison.pdb_file, config.pdb_file)
+    info_b = info if from_input or comparison_info is None else comparison_info
+    source_b = "the input ensemble" if from_input else "the comparison PDB"
+    models_a, models_b = comparison_models(config, info, info_b)
+    if comparison.models is not None:
+        _check_models(models_b, info_b, source_b)
+    if config.chains:
+        missing = [chain for chain in config.chains if chain not in info_b.residues_by_chain]
+        if missing:
+            raise ValueError(
+                f"Chain(s) not found in the comparison PDB: {', '.join(missing)}. "
+                f"Available chains: {', '.join(sorted(info_b.residues_by_chain))}"
+            )
+    if from_input:
+        shared = sorted(set(models_a) & set(models_b))
+        if set(models_a) == set(models_b):
+            raise ValueError(
+                "The two ensembles are the same models of the same file "
+                f"({format_models(models_a)}). Choose other models with --compare-models "
+                "(and --models for ensemble A)."
+            )
+        if shared:
+            warnings.warn(
+                f"The compared ensembles share model(s) {format_models(shared)}; shared "
+                "models make the two ensembles look more alike.",
+                OverlappingEnsemblesWarning,
+                stacklevel=3,
+            )
+    for label, models in (("A", models_a), ("B", models_b)):
+        if len(models) < 2:
+            raise ValueError(
+                f"Ensemble {label} has {len(models)} model; the comparison needs at least 2."
+            )
+    blocks = n_blocks(len(models_a), len(models_b), comparison.block_size)
+    if blocks < MIN_BLOCKS:
+        raise ValueError(
+            f"Too few blocks ({blocks}) for the permutation test: {len(models_a)} and "
+            f"{len(models_b)} models in blocks of {comparison.block_size} give fewer than "
+            f"{MIN_BLOCKS}. Use a smaller --block-size."
+        )
+    common = [
+        chain
+        for chain in selected_chains
+        if info.residues_by_chain.get(chain, set()) & info_b.residues_by_chain.get(chain, set())
+    ]
+    if not common:
+        raise ValueError(
+            "The two ensembles have no residues in common (residues are matched on chain "
+            "and residue number)."
+        )
+
+
 def validate_against_structure(
     config: AnalysisConfig,
     info: StructureInfo,
     reference_info: StructureInfo | None = None,
+    comparison_info: StructureInfo | None = None,
 ) -> None:
-    """Check chains, reference models and residue selections against parsed structures."""
+    """Check chains, models, reference models and residue selections against parsed
+    structures. ``comparison_info`` describes the comparison PDB, when there is one."""
     available_chains = sorted(info.residues_by_chain)
     if config.chains:
         missing = [chain for chain in config.chains if chain not in info.residues_by_chain]
@@ -160,6 +303,11 @@ def validate_against_structure(
         selected_chains = list(config.chains)
     else:
         selected_chains = available_chains
+
+    if config.models is not None:
+        _check_models(parse_model_selections(config.models), info, "the input ensemble")
+    if config.comparison is not None:
+        _validate_comparison_against_structure(config, info, comparison_info, selected_chains)
 
     reference = config.reference
     if reference is not None:

@@ -8,6 +8,7 @@ import pytest
 from flexgeo2.config import (
     AnalysisConfig,
     ClusteringConfig,
+    ComparisonConfig,
     FeatureConfig,
     OutputConfig,
     ReferenceConfig,
@@ -15,6 +16,7 @@ from flexgeo2.config import (
 from flexgeo2.geometry import StructureInfo
 from flexgeo2.outputs import OutputDirectoryNotEmptyError
 from flexgeo2.validation import (
+    OverlappingEnsemblesWarning,
     UnscaledFeaturesWarning,
     validate_against_structure,
     validate_config,
@@ -291,3 +293,134 @@ def test_scaled_or_two_features_do_not_warn(pdb_file: Path, features: FeatureCon
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         validate_config(AnalysisConfig(pdb_file=pdb_file, features=features))
+
+
+# --- model selection and ensemble comparison ---
+
+
+def _comparison_config(input_pdb: Path, **kwargs) -> AnalysisConfig:
+    return AnalysisConfig(pdb_file=input_pdb, comparison=ComparisonConfig(**kwargs))
+
+
+@pytest.fixture
+def forty_models() -> StructureInfo:
+    return StructureInfo(model_ids=list(range(1, 41)), residues_by_chain={"A": set(range(1, 16))})
+
+
+def test_comparison_needs_a_second_ensemble(pdb_file: Path) -> None:
+    with pytest.raises(ValueError, match="--compare-pdb\\) and/or models"):
+        validate_config(_comparison_config(pdb_file))
+
+
+def test_comparison_pdb_must_exist(pdb_file: Path, tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="Comparison PDB file not found"):
+        validate_config(_comparison_config(pdb_file, pdb_file=tmp_path / "missing.pdb"))
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"n_permutations": 98}, "n_permutations must be an integer of at least 99"),
+        ({"n_permutations": 999.0}, "n_permutations must be an integer"),
+        ({"block_size": 0}, "block_size must be a positive integer"),
+        ({"fdr_alpha": 0.0}, "fdr_alpha must be a number between 0 and 1"),
+        ({"fdr_alpha": 1.0}, "fdr_alpha must be a number between 0 and 1"),
+        ({"fdr_alpha": "x"}, "fdr_alpha must be a number between 0 and 1"),
+        ({"seed": -1}, "seed must be a non-negative integer"),
+        ({"models": ["21-x"]}, "Invalid model selection"),
+    ],
+)
+def test_comparison_settings_are_checked(pdb_file: Path, options: dict, message: str) -> None:
+    config = AnalysisConfig(
+        pdb_file=pdb_file, comparison=ComparisonConfig(**{"models": ["2-3"], **options})
+    )
+    with pytest.raises(ValueError, match=message):
+        validate_config(config)
+
+
+def test_model_selection_syntax_is_checked(pdb_file: Path) -> None:
+    with pytest.raises(ValueError, match="Invalid model selection 'A:1-3'"):
+        validate_config(AnalysisConfig(pdb_file=pdb_file, models=["A:1-3"]))
+
+
+def test_models_must_exist(pdb_file: Path, forty_models: StructureInfo) -> None:
+    with pytest.raises(ValueError, match="Model\\(s\\) 41-45 not found in the input ensemble"):
+        validate_against_structure(AnalysisConfig(pdb_file=pdb_file, models=["1-45"]), forty_models)
+    config = AnalysisConfig(
+        pdb_file=pdb_file, models=["1-20"], comparison=ComparisonConfig(models=["39-42"])
+    )
+    with pytest.raises(ValueError, match="Model\\(s\\) 41-42 not found in the input ensemble"):
+        validate_against_structure(config, forty_models)
+
+
+def test_compare_models_are_checked_against_the_comparison_pdb(
+    pdb_file: Path, tmp_path: Path, forty_models: StructureInfo
+) -> None:
+    other = tmp_path / "other.pdb"
+    other.write_text("HEADER test\n")
+    other_info = StructureInfo(model_ids=[1, 2, 3, 4], residues_by_chain={"A": {1, 2}})
+    config = AnalysisConfig(
+        pdb_file=pdb_file, comparison=ComparisonConfig(pdb_file=other, models=["3-6"])
+    )
+    with pytest.raises(ValueError, match="5-6 not found in the comparison PDB"):
+        validate_against_structure(config, forty_models, comparison_info=other_info)
+
+
+def test_identical_model_sets_from_one_file_are_rejected(
+    pdb_file: Path, forty_models: StructureInfo
+) -> None:
+    config = AnalysisConfig(
+        pdb_file=pdb_file, models=["1-20"], comparison=ComparisonConfig(models=["1-20"])
+    )
+    with pytest.raises(ValueError, match="same models of the same file"):
+        validate_against_structure(config, forty_models)
+    # The input named again with --compare-pdb is the same file.
+    config.comparison = ComparisonConfig(pdb_file=pdb_file, models=["1-20"])
+    with pytest.raises(ValueError, match="same models of the same file"):
+        validate_against_structure(config, forty_models)
+
+
+def test_overlapping_model_sets_give_a_warning(pdb_file: Path, forty_models: StructureInfo) -> None:
+    config = AnalysisConfig(
+        pdb_file=pdb_file, models=["1-20"], comparison=ComparisonConfig(models=["15-30"])
+    )
+    with pytest.warns(OverlappingEnsemblesWarning, match="share model\\(s\\) 15-20"):
+        validate_against_structure(config, forty_models)
+
+    config.comparison = ComparisonConfig(models=["21-40"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validate_against_structure(config, forty_models)
+
+
+def test_comparison_needs_two_models_and_four_blocks(
+    pdb_file: Path, forty_models: StructureInfo
+) -> None:
+    config = AnalysisConfig(
+        pdb_file=pdb_file, models=["1-20"], comparison=ComparisonConfig(models=["21"])
+    )
+    with pytest.raises(ValueError, match="Ensemble B has 1 model"):
+        validate_against_structure(config, forty_models)
+
+    config.comparison = ComparisonConfig(models=["21-40"], block_size=10)
+    validate_against_structure(config, forty_models)  # 2 + 2 = 4 blocks: accepted
+    config.comparison = ComparisonConfig(models=["21-40"], block_size=20)
+    with pytest.raises(ValueError, match="Too few blocks \\(2\\).*smaller --block-size"):
+        validate_against_structure(config, forty_models)
+
+
+def test_comparison_needs_common_residues_and_chains(
+    pdb_file: Path, tmp_path: Path, forty_models: StructureInfo
+) -> None:
+    other = tmp_path / "other.pdb"
+    other.write_text("HEADER test\n")
+    config = AnalysisConfig(pdb_file=pdb_file, comparison=ComparisonConfig(pdb_file=other))
+
+    disjoint = StructureInfo(model_ids=[1, 2], residues_by_chain={"A": {20, 21}})
+    with pytest.raises(ValueError, match="no residues in common"):
+        validate_against_structure(config, forty_models, comparison_info=disjoint)
+
+    other_chain = StructureInfo(model_ids=[1, 2], residues_by_chain={"B": {1, 2}})
+    config.chains = ["A"]
+    with pytest.raises(ValueError, match="Chain\\(s\\) not found in the comparison PDB: A"):
+        validate_against_structure(config, forty_models, comparison_info=other_chain)

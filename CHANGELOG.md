@@ -132,6 +132,41 @@ model numbers, so results and scripts written for it need updating: see
     rejected (periodic angles), as is `arc_length` for now. More than two features
     without scaling gives a warning. README.md names the features and scaling when they
     are not the defaults.
+- **Ensemble-vs-ensemble comparison** (`AnalysisConfig.comparison`, a
+  `ComparisonConfig`): `--compare-pdb PATH` and/or `--compare-models 21-40` give ensemble
+  B; `--n-permutations` (999), `--block-size` (1), `--fdr-alpha` (0.05) and `--seed` (0)
+  set the test. Without these options nothing changes.
+  - Per residue, the energy distance (V-statistic) between the two ensembles' feature
+    distributions, with the features transformed and scaled as for dmax and the scaler
+    fitted on both ensembles pooled. Residues are matched on chain and residue number.
+  - Block permutation test: contiguous blocks of `--block-size` models, never mixing the
+    ensembles, shuffled between them; `p = (1 + #{E_perm >= E_obs}) / (1 + N)`.
+    Benjamini-Hochberg over the tested residues; a residue has changed when q <
+    `--fdr-alpha`. Results are the same for the same `--seed`.
+  - Per feature, the 1D Wasserstein distance and the mean shift (B - A), in scaled units.
+  - Residues in only one ensemble, or with fewer than 2 defined models in either, are
+    listed and not tested: their statistics are empty and `significant` is missing
+    (pandas nullable boolean `<NA>`, an empty cell in the CSV), never False, so they do
+    not read as unchanged. Elsewhere, models with an undefined feature are left out for
+    that residue only.
+  - New outputs: `comparison/residues.csv` (with `name_b` for mutated positions, `tested`
+    and `untested_reason`), `comparison/profile.png`, and an energy-distance panel on
+    `overview.png`. README.md lists the changed and the untested residues and the
+    permutation settings; the terminal summary has one line; `run.json` records the
+    options, both ensembles' models, B's checksum and the pooled scaler under
+    `comparison`.
+  - New module `flexgeo2.comparison` (`ComparisonService`, `energy_statistics`,
+    `block_permutations`), `ComparisonResult` in `AnalysisResult.comparison`, and
+    `AnalysisResult.plot_comparison()`.
+  - On `tests/data/two_state_switch.pdb` with z-score scaling, models 1-20 against 21-40
+    change exactly residues 8-11; models 1-10 against 11-20 change none.
+  - Same-file ensembles must not be identical; shared models give a warning. Each
+    ensemble needs at least 2 models and the two together at least 4 blocks.
+- **Model selection**: `--models 1-20` (`AnalysisConfig.models`) analyses only the given
+  PDB `MODEL` numbers of the input, for the whole run. A `--reference-model` may be any
+  model of the input. README.md names the models analysed.
+- `scipy>=1.11` is now a declared dependency (it was already installed with
+  scikit-learn), and its version is recorded in `run.json`.
 - With more than 4 chains, `overview.png`, `reference/heatmap.png` and
   `clusters/clusters.png` are written one per chain (`overview_A.png`, ...); a single
   overview for 24 chains would be 231 inches tall.

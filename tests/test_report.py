@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
@@ -42,7 +43,15 @@ def two_chain_ensemble(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def full_run(tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Path) -> Path:
+def second_ensemble(tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Path) -> Path:
+    """A copy of the two-chain ensemble, as ensemble B of a comparison."""
+    return Path(shutil.copy(two_chain_ensemble, tmp_path_factory.mktemp("b") / "second.pdb"))
+
+
+@pytest.fixture(scope="module")
+def full_run(
+    tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Path, second_ensemble: Path
+) -> Path:
     """Every analysis and every optional table, on a two-chain, three-model ensemble."""
     output_dir = tmp_path_factory.mktemp("report") / "out"
     exit_code = main(
@@ -62,6 +71,10 @@ def full_run(tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Path)
             "--distance-matrices",
             "--plot-residues",
             "3,A:5",
+            "--compare-pdb",
+            str(second_ensemble),
+            "--n-permutations",
+            "99",
         ]
     )
     assert exit_code == 0
@@ -102,6 +115,7 @@ PER_CHAIN_FIGURES = {
     "overview_<chain>.png",
     "reference/heatmap_<chain>.png",
     "clusters/clusters_<chain>.png",
+    "comparison/profile_<chain>.png",
 }
 
 
@@ -125,20 +139,26 @@ def test_more_than_four_chains_get_one_figure_per_chain(tmp_path: Path) -> None:
     exit_code = main(
         [str(pdb), "--output-dir", str(output_dir), "--reference-model", "2"]
         + ["--cluster-residues", "--cluster-min-size", "2"]
+        + ["--models", "1-2", "--compare-models", "2-3", "--n-permutations", "99"]
     )
     assert exit_code == 0
 
     figures = [name for name in files_on_disk(output_dir) if name.endswith(".png")]
     assert figures == sorted(
         f"{stem}_{chain}.png"
-        for stem in ("overview", "reference/heatmap", "clusters/clusters")
+        for stem in ("overview", "reference/heatmap", "clusters/clusters", "comparison/profile")
         for chain in "ABCDE"
     )
     readme = (output_dir / "README.md").read_text()
     assert "Start with `overview_<chain>.png`" in readme
     for display in PER_CHAIN_FIGURES:
         assert f"`{display}`" in readme, display
-    for display in ("overview.png", "reference/heatmap.png", "clusters/clusters.png"):
+    for display in (
+        "overview.png",
+        "reference/heatmap.png",
+        "clusters/clusters.png",
+        "comparison/profile.png",
+    ):
         assert f"`{display}`" not in readme, display
     assert written_files(output_dir) == files_on_disk(output_dir)
 
@@ -150,10 +170,16 @@ def test_readme_skips_outputs_of_analyses_that_did_not_run(tmp_path: Path) -> No
     readme = (output_dir / "README.md").read_text()
 
     assert "`geometry/residues.csv`" in readme
-    for absent in ("reference/", "clusters/", "range_clusters/", "models_by_chain"):
+    for absent in ("reference/", "clusters/", "range_clusters/", "models_by_chain", "comparison/"):
         assert absent not in readme, absent
     assert "Distance to reference" not in readme
-    assert json.loads((output_dir / "run.json").read_text())["hdbscan"] is None
+    assert "Ensemble comparison" not in readme
+    assert "Models analysed" not in readme
+    manifest = json.loads((output_dir / "run.json").read_text())
+    assert manifest["hdbscan"] is None
+    assert manifest["comparison"] is None
+    assert manifest["parameters"]["models"] is None
+    assert manifest["parameters"]["comparison"] is None
 
 
 def test_readme_gives_the_hdbscan_settings_used(tmp_path: Path) -> None:
@@ -373,7 +399,9 @@ THREE_FEATURES = ("curvature", "torsion", "writhing")
 
 
 @pytest.fixture(scope="module")
-def feature_run(tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Path) -> Path:
+def feature_run(
+    tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Path, second_ensemble: Path
+) -> Path:
     output_dir = tmp_path_factory.mktemp("features") / "out"
     exit_code = main(
         [
@@ -388,6 +416,10 @@ def feature_run(tmp_path_factory: pytest.TempPathFactory, two_chain_ensemble: Pa
             "--cluster-min-size",
             "2",
             *FEATURE_ARGUMENTS,
+            "--compare-pdb",
+            str(second_ensemble),
+            "--n-permutations",
+            "99",
         ]
     )
     assert exit_code == 0
@@ -425,6 +457,8 @@ def test_default_guide_leaves_out_the_extra_feature_columns() -> None:
     assert "reference_writhing" not in guide["reference/distances.csv"].columns
     assert "writhing" not in guide["clusters/assignments.csv"].columns
     assert "writhing" in guide["geometry/descriptors.csv"].columns  # always written
+    assert "writhing_wasserstein" not in guide["comparison/residues.csv"].columns
+    assert "curvature_wasserstein" in guide["comparison/residues.csv"].columns
 
 
 def test_manifest_records_the_features_and_the_fitted_scaler(feature_run: Path) -> None:

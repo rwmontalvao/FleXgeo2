@@ -19,7 +19,7 @@ import pytest
 from pandas.testing import assert_frame_equal
 
 from flexgeo2 import AnalysisConfig, ClusteringConfig, FlexGeo2App, ReferenceConfig
-from flexgeo2.config import FeatureConfig, OutputConfig
+from flexgeo2.config import ComparisonConfig, FeatureConfig, OutputConfig
 from flexgeo2.geometry import GeometryService
 
 pytest.importorskip("melodia_py")
@@ -69,6 +69,42 @@ def test_defaults_reproduce_the_release_before_configurable_features(
     default_result, name: str, table
 ) -> None:
     assert_frame_equal(_as_written(table(default_result)), _golden(name), check_exact=True)
+
+
+@pytest.fixture(scope="module")
+def result_with_comparison(tmp_path_factory: pytest.TempPathFactory):
+    second = tmp_path_factory.mktemp("b") / "second.pdb"
+    second.write_bytes(TWO_STATE.read_bytes())
+    config = _config()
+    config.comparison = ComparisonConfig(pdb_file=second, n_permutations=99)
+    return FlexGeo2App().run(config)
+
+
+@pytest.mark.parametrize(
+    ("name", "table"),
+    [
+        ("residues", lambda result: result.residue_summary_df),
+        ("distances", lambda result: result.distance_result.long_df),
+        ("cluster_assignments", lambda result: result.residue_clustering.assignments_df),
+        ("range_assignments", lambda result: result.residue_range_clustering.assignments_df),
+    ],
+)
+def test_a_comparison_changes_no_other_result(result_with_comparison, name: str, table) -> None:
+    # The comparison fits its own scaler on both ensembles; everything else is unchanged.
+    assert result_with_comparison.comparison is not None
+    assert_frame_equal(_as_written(table(result_with_comparison)), _golden(name), check_exact=True)
+
+
+def test_all_models_selected_explicitly_changes_nothing(default_result) -> None:
+    config = _config()
+    config.models = ["1-40"]
+    explicit = FlexGeo2App().run(config)
+
+    assert_frame_equal(explicit.residue_summary_df, default_result.residue_summary_df)
+    assert_frame_equal(explicit.distance_result.long_df, default_result.distance_result.long_df)
+    assert_frame_equal(
+        explicit.residue_clustering.assignments_df, default_result.residue_clustering.assignments_df
+    )
 
 
 def test_explicit_identity_scaling_changes_nothing(default_result) -> None:

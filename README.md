@@ -68,7 +68,7 @@ result.save("results")  # the same folder the CLI writes: tables, figures, READM
 ```
 
 Figures: `plot_overview()`, `plot_distance_heatmap()`, `plot_cluster_map()`,
-`plot_residue("A:45")` and `plot_residue_range("A:10-20")`. Save one with
+`plot_residue("A:45")`, `plot_residue_range("A:10-20")` and `plot_comparison()`. Save one with
 `flexgeo2.save_figure(fig, "figure.pdf")` to keep its fonts editable, as in the files
 FleXgeo2 writes.
 
@@ -199,6 +199,53 @@ flexgeo2 path/to/ensemble.pdb \
 
 `--reference-pdb-model` is only valid together with `--reference-pdb`.
 
+To analyse only some models of the input, give their PDB `MODEL` numbers (ranges and
+comma-separated lists; the option can be repeated):
+
+```bash
+flexgeo2 path/to/ensemble.pdb --models 1-20
+```
+
+To compare two ensembles residue by residue, for example apo against holo or wild type
+against a mutant, give the second ensemble as another file, as other models of the input,
+or both:
+
+```bash
+# Models 1-20 against models 21-40 of the same file
+flexgeo2 path/to/ensemble.pdb --models 1-20 --compare-models 21-40 --scaling zscore
+
+# The whole input against a second file
+flexgeo2 path/to/apo.pdb --compare-pdb path/to/holo.pdb --scaling zscore
+```
+
+For each residue, FleXgeo2 compares the two ensembles' distributions in feature space
+(`--features`, transformed and scaled as for dmax, with the scaler fitted on both
+ensembles pooled) with the energy distance. It needs no superposition, uses all features
+together, and detects changes of shape (a residue that becomes bimodal) as well as shifts.
+A permutation test gives a p-value per residue, and the Benjamini-Hochberg procedure
+controls the false discovery rate over the tested residues: a residue has changed when
+its q-value is below `--fdr-alpha` (default 0.05). For each feature, the 1D Wasserstein
+distance and the mean shift (B - A) show which descriptor changed. Results are in
+`comparison/residues.csv` and `comparison/profile.png`, and the energy distance is added
+to `overview.png`.
+
+- Residues are matched on chain and residue number. Residues present in only one
+  ensemble, and residues with fewer than 2 models with defined features in either
+  ensemble (the chain ends), are listed and not tested. At other residues, models with an
+  undefined feature are left out for that residue only.
+- `--n-permutations` (default 999) sets the smallest possible p-value, 1 / (1 + N).
+  `--seed` (default 0) makes the permutations, and so the results, reproducible.
+- **Choose `--block-size` for MD.** The permutation test assumes the models are
+  independent. That holds for NMR models and the default `--block-size 1`. Consecutive MD
+  frames are correlated, and with block size 1 nearly every residue comes out as changed.
+  Set `--block-size` to at least the autocorrelation time of the descriptors, in frames
+  (for example from the autocorrelation of curvature and torsion at a few flexible
+  residues): blocks of that many consecutive frames are permuted together, and a block
+  never mixes the two ensembles. There must be at least 4 blocks in all. FleXgeo2 does
+  not choose the block size for you.
+- When both ensembles come from the same file, their model sets must differ; shared
+  models are allowed, with a warning.
+
 To cluster conformations independently for each residue:
 
 ```bash
@@ -249,10 +296,13 @@ results/
 │   ├── assignments.csv          # per model and residue: cluster label, probability
 │   ├── residues.csv             # per residue: number of clusters, noise fraction
 │   └── clusters.png             # cluster of every model at every residue
-└── range_clusters/              # with --cluster-residue-range
-    ├── assignments.csv          # per model and range: cluster label, PCA coordinates
-    ├── ranges.csv               # per range: number of clusters, noise fraction
-    └── <chain>_<start-end>.png
+├── range_clusters/              # with --cluster-residue-range
+│   ├── assignments.csv          # per model and range: cluster label, PCA coordinates
+│   ├── ranges.csv               # per range: number of clusters, noise fraction
+│   └── <chain>_<start-end>.png
+└── comparison/                  # with --compare-pdb or --compare-models
+    ├── residues.csv             # per residue: energy distance, p, q, changed or not
+    └── profile.png              # energy distance, -log10 q, Wasserstein per feature
 ```
 
 Figures use the extension of `--plot-format` (`png` by default, `pdf` or `svg`).
@@ -268,8 +318,8 @@ Some files are written only when they apply:
   `--distance-matrices`
 - `residue_plots/<chain>_<residue number>_<name>.png`: curvature vs torsion of each
   residue chosen with `--plot-residues`
-- `overview_<chain>.png`, `reference/heatmap_<chain>.png` and
-  `clusters/clusters_<chain>.png`: with more than 4 chains, these figures are written
+- `overview_<chain>.png`, `reference/heatmap_<chain>.png`,
+  `clusters/clusters_<chain>.png` and `comparison/profile_<chain>.png`: with more than 4 chains, these figures are written
   one per chain instead of one for all chains, which would be too tall to read
 
 In file names, `<chain>` is the chain ID. When two chain IDs differ only by case (e.g.

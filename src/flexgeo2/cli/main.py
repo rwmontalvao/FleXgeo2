@@ -14,6 +14,7 @@ from flexgeo2.config import (
     TORSION_TRANSFORMS,
     AnalysisConfig,
     ClusteringConfig,
+    ComparisonConfig,
     FeatureConfig,
     OutputConfig,
     ReferenceConfig,
@@ -21,7 +22,15 @@ from flexgeo2.config import (
 from flexgeo2.outputs import OutputDirectoryNotEmptyError
 from flexgeo2.pipeline import FlexGeo2App
 from flexgeo2.report import render_terminal_summary
-from flexgeo2.validation import UnscaledFeaturesWarning, validate_features
+from flexgeo2.validation import (
+    MIN_PERMUTATIONS,
+    OverlappingEnsemblesWarning,
+    UnscaledFeaturesWarning,
+    validate_features,
+)
+
+# Comparison settings that mean nothing without a second ensemble.
+_COMPARISON_SETTINGS = ("n_permutations", "block_size", "fdr_alpha", "seed")
 
 
 def fraction_in_unit_interval(value: str) -> float:
@@ -55,6 +64,16 @@ def positive_float(value: str) -> float:
     if not math.isfinite(number) or number <= 0.0:
         raise argparse.ArgumentTypeError("must be a number greater than 0.")
     return number
+
+
+def fraction_open_unit_interval(value: str) -> float:
+    try:
+        fraction = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number between 0 and 1 (exclusive).") from exc
+    if not (0.0 < fraction < 1.0):
+        raise argparse.ArgumentTypeError("must be a number between 0 and 1 (exclusive).")
+    return fraction
 
 
 def feature_list(value: str) -> tuple[str, ...]:
@@ -100,6 +119,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="chains",
         help="Chain ID to keep. Can be repeated, e.g. --chain A --chain B",
+    )
+    parser.add_argument(
+        "--models",
+        action="append",
+        metavar="SELECTION",
+        help=(
+            "PDB MODEL numbers of the input to analyse, e.g. 1-20 or 1,5,10-12 (can be "
+            "repeated). This is ensemble A of a comparison. Default: all models"
+        ),
     )
     parser.add_argument(
         "--n-jobs",
@@ -182,6 +210,54 @@ def build_parser() -> argparse.ArgumentParser:
             "PDB MODEL number to use from --reference-pdb. Defaults to the first model "
             "found in that file. Requires --reference-pdb."
         ),
+    )
+    comparison_group = parser.add_argument_group(
+        "ensemble comparison",
+        "Compare ensemble A (the input, or its --models) with ensemble B, residue by "
+        "residue: energy distance, block permutation test and Benjamini-Hochberg FDR.",
+    )
+    comparison_group.add_argument(
+        "--compare-pdb",
+        type=Path,
+        metavar="PATH",
+        help="PDB file of ensemble B. Default: the input file (with --compare-models).",
+    )
+    comparison_group.add_argument(
+        "--compare-models",
+        action="append",
+        metavar="SELECTION",
+        help=(
+            "PDB MODEL numbers of ensemble B, e.g. 21-40 (can be repeated). "
+            "Default: all models of --compare-pdb."
+        ),
+    )
+    comparison_group.add_argument(
+        "--n-permutations",
+        type=int_at_least(MIN_PERMUTATIONS),
+        default=None,
+        help="Permutations for the p-values. Default: 999",
+    )
+    comparison_group.add_argument(
+        "--block-size",
+        type=int_at_least(1),
+        default=None,
+        help=(
+            "Consecutive models permuted together. 1 for independent models (NMR); for MD, "
+            "at least the autocorrelation time in frames. Default: 1"
+        ),
+    )
+    comparison_group.add_argument(
+        "--fdr-alpha",
+        type=fraction_open_unit_interval,
+        default=None,
+        help="A residue has changed when its Benjamini-Hochberg q-value is below this. "
+        "Default: 0.05",
+    )
+    comparison_group.add_argument(
+        "--seed",
+        type=int_at_least(0),
+        default=None,
+        help="Seed for the permutations; the same seed gives the same results. Default: 0",
     )
     parser.add_argument(
         "--cluster-residues",
@@ -274,6 +350,17 @@ def build_config(args: argparse.Namespace) -> AnalysisConfig:
         scaling=args.scaling,
     )
 
+    comparison = None
+    if args.compare_pdb is not None or args.compare_models:
+        settings = {
+            name: getattr(args, name)
+            for name in _COMPARISON_SETTINGS
+            if getattr(args, name) is not None
+        }
+        comparison = ComparisonConfig(
+            pdb_file=args.compare_pdb, models=args.compare_models or None, **settings
+        )
+
     return AnalysisConfig(
         pdb_file=args.pdb_file,
         chains=args.chains,
@@ -285,6 +372,8 @@ def build_config(args: argparse.Namespace) -> AnalysisConfig:
         reference=reference,
         clustering=clustering,
         output=output,
+        models=args.models or None,
+        comparison=comparison,
     )
 
 
@@ -305,6 +394,14 @@ def parse_args(parser: argparse.ArgumentParser, argv: list[str] | None = None):
         parser.error("--reference-pdb-model requires --reference-pdb.")
     if args.distance_matrices and args.reference_model is None and args.reference_pdb is None:
         parser.error("--distance-matrices requires --reference-model or --reference-pdb.")
+    if args.compare_pdb is None and not args.compare_models:
+        given = [
+            "--" + name.replace("_", "-")
+            for name in _COMPARISON_SETTINGS
+            if getattr(args, name) is not None
+        ]
+        if given:
+            parser.error(f"{', '.join(given)} need(s) --compare-pdb or --compare-models.")
     return args
 
 
@@ -321,6 +418,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{parser.prog}: warning: {warning.message}", file=sys.stderr)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UnscaledFeaturesWarning)
+            warnings.simplefilter("always", OverlappingEnsemblesWarning)
+            show_warning = warnings.showwarning
+
+            def show_as_line(message, category, *args, **kwargs):
+                # Raised before Melodia runs: shown at once, as one plain line.
+                if issubclass(category, OverlappingEnsemblesWarning):
+                    print(f"{parser.prog}: warning: {message}", file=sys.stderr)
+                else:
+                    show_warning(message, category, *args, **kwargs)
+
+            warnings.showwarning = show_as_line
             result = FlexGeo2App().run(config)
     except OutputDirectoryNotEmptyError as exc:
         print(

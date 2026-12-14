@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from flexgeo2.selection import ResidueSelection, parse_residue_selections, select_residues
+from flexgeo2.selection import (
+    ResidueSelection,
+    format_models,
+    parse_model_selections,
+    parse_residue_selections,
+    select_residues,
+)
 
 
 def test_parse_accepts_numbers_ranges_chains_and_lists() -> None:
@@ -58,3 +64,21 @@ def test_select_rejects_unknown_chain() -> None:
 def test_select_names_missing_residues(text: str, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         select_residues(parse_residue_selections([text]), RESIDUES)
+
+
+def test_parse_models_accepts_numbers_ranges_lists_and_integers() -> None:
+    assert parse_model_selections(["1-3", "7, 5-6", "3"]) == [1, 2, 3, 5, 6, 7]
+    assert parse_model_selections([21, "22"]) == [21, 22]
+    assert parse_model_selections("4-5") == [4, 5]
+
+
+@pytest.mark.parametrize("text", ["A:1-3", "-1", "3-1", "1.5", "x", "1-", ""])
+def test_parse_models_rejects_malformed_selections(text: str) -> None:
+    with pytest.raises(ValueError, match="model selection"):
+        parse_model_selections([text])
+
+
+def test_format_models_joins_runs() -> None:
+    assert format_models([3, 1, 2, 7, 9, 10]) == "1-3, 7, 9-10"
+    assert format_models([5]) == "5"
+    assert format_models([]) == ""

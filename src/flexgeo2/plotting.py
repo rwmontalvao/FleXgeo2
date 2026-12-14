@@ -13,6 +13,9 @@ def sanitize_chain_id(chain) -> str:
 
 
 NOISE_COLOR = "#9e9e9e"
+# Residues that changed significantly between two ensembles, and the others.
+SIGNIFICANT_COLOR = "#c0392b"
+NOT_SIGNIFICANT_COLOR = "#9e9e9e"
 # Clusters past the end of the palette share this colour and one "Other clusters" entry
 # in legends: dark grey, distinct from the palette, the noise grey and the black
 # reference star.
@@ -198,8 +201,9 @@ class BasePlotter:
 class OverviewPlotter(BasePlotter):
     """Per-residue results along the sequence, one panel per quantity, per chain.
 
-    Curvature, torsion and dmax are always shown; clusters per residue and the distance
-    to the reference are added when those analyses ran.
+    Curvature, torsion and dmax are always shown; clusters per residue, the distance to
+    the reference and the energy distance to ensemble B are added when those analyses
+    ran.
     """
 
     PANEL_HEIGHTS = {
@@ -208,6 +212,7 @@ class OverviewPlotter(BasePlotter):
         "dmax": 1.4,
         "clusters": 1.2,
         "distance": 1.6,
+        "comparison": 1.4,
     }
 
     @styled
@@ -220,6 +225,7 @@ class OverviewPlotter(BasePlotter):
         max_models_in_plot: int = 12,
         cluster_summary_df=None,
         distance_summary_df=None,
+        comparison_df=None,
     ) -> None:
         import matplotlib.pyplot as plt
 
@@ -230,6 +236,7 @@ class OverviewPlotter(BasePlotter):
             max_models_in_plot=max_models_in_plot,
             cluster_summary_df=cluster_summary_df,
             distance_summary_df=distance_summary_df,
+            comparison_df=comparison_df,
         )
         fig.savefig(output_path, dpi=300, bbox_inches="tight")
         plt.close(fig)
@@ -243,6 +250,7 @@ class OverviewPlotter(BasePlotter):
         max_models_in_plot: int = 12,
         cluster_summary_df=None,
         distance_summary_df=None,
+        comparison_df=None,
     ):
         import matplotlib.pyplot as plt
         from matplotlib.ticker import MaxNLocator
@@ -252,6 +260,8 @@ class OverviewPlotter(BasePlotter):
             panels.append("clusters")
         if distance_summary_df is not None:
             panels.append("distance")
+        if comparison_df is not None:
+            panels.append("comparison")
         heights = [self.PANEL_HEIGHTS[panel] for panel in panels]
 
         chains = list(summary_df["chain"].drop_duplicates())
@@ -320,12 +330,28 @@ class OverviewPlotter(BasePlotter):
                 )
                 axes["distance"].set_ylabel("Distance to\nreference")
 
+            if comparison_df is not None:
+                compared = self._align(
+                    chain_df, comparison_df, chain, ["energy_distance", "significant"]
+                )
+                # Missing: untested, or not in the comparison.
+                significant = compared["significant"].fillna(False).to_numpy(dtype=bool)
+                axes["comparison"].bar(
+                    x_values,
+                    compared["energy_distance"].fillna(0.0),
+                    width=bar_width,
+                    color=[
+                        SIGNIFICANT_COLOR if flag else NOT_SIGNIFICANT_COLOR for flag in significant
+                    ],
+                )
+                axes["comparison"].set_ylabel("Energy distance\n(vs ensemble B)")
+
             title = f"Chain {chain}" if chain not in (None, "") else "Chain"
             axes["curvature"].set_title(title)
             for panel in panels:
                 axis = axes[panel]
                 axis.grid(alpha=0.3)
-                if panel in ("dmax", "clusters"):
+                if panel in ("dmax", "clusters", "comparison"):
                     axis.grid(axis="x", visible=False)
                 axis.tick_params(labelbottom=False)
             if len(x_values):
@@ -633,4 +659,110 @@ class ResidueRangeClusterPlotter:
         ax.set_ylabel("PC2")
         ax.legend(loc="best")
         ax.grid(alpha=0.3)
+        return fig
+
+
+class ComparisonProfilePlotter(BasePlotter):
+    """Ensemble comparison along the sequence, three panels per chain: energy distance
+    (significant residues marked), -log10 q-value with the FDR threshold, and the 1D
+    Wasserstein distance of each feature."""
+
+    @styled
+    def plot(
+        self, residues_df, output_path: str | Path, features, fdr_alpha: float, title: str
+    ) -> None:
+        import matplotlib.pyplot as plt
+
+        fig = self.render(residues_df, features=features, fdr_alpha=fdr_alpha, title=title)
+        fig.savefig(output_path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+    @styled
+    def render(self, residues_df, features, fdr_alpha: float, title: str):
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        features = list(features)
+        heights = [2.0, 1.3, 0.35 * len(features) + 0.6]
+        chains = list(residues_df["chain"].drop_duplicates())
+        fig = plt.figure(
+            figsize=(14, 0.8 + len(chains) * (sum(heights) + 0.6)), constrained_layout=True
+        )
+        grid = fig.add_gridspec(nrows=len(chains) * 3, ncols=1, height_ratios=heights * len(chains))
+        threshold = -np.log10(fdr_alpha)
+        for chain_index, chain in enumerate(chains):
+            chain_df = residues_df[residues_df["chain"] == chain].sort_values("order")
+            tested = chain_df[chain_df["tested"]]
+            significant = tested[tested["significant"].to_numpy(dtype=bool)]
+            energy_axis = fig.add_subplot(grid[chain_index * 3])
+            q_axis = fig.add_subplot(grid[chain_index * 3 + 1], sharex=energy_axis)
+            strip_axis = fig.add_subplot(grid[chain_index * 3 + 2], sharex=energy_axis)
+
+            energy_axis.plot(
+                chain_df["order"],
+                chain_df["energy_distance"],
+                marker="o",
+                markersize=3,
+                linewidth=1,
+                color="#4c4c4c",
+            )
+            if not significant.empty:
+                energy_axis.scatter(
+                    significant["order"],
+                    significant["energy_distance"],
+                    color=SIGNIFICANT_COLOR,
+                    zorder=3,
+                    label=f"Changed (q < {fdr_alpha:g})",
+                )
+                energy_axis.legend(loc="upper right", fontsize=8)
+            energy_axis.set_ylabel("Energy distance")
+            name = f"Chain {chain}" if chain not in (None, "") else "Chain"
+            energy_axis.set_title(name)
+
+            orders = chain_df["order"].to_numpy()
+            bar_width = residue_bar_width(len(orders))
+            q_axis.bar(
+                tested["order"],
+                -np.log10(tested["q_value"].to_numpy(dtype=float)),
+                width=bar_width,
+                color=[
+                    SIGNIFICANT_COLOR if flag else NOT_SIGNIFICANT_COLOR
+                    for flag in tested["significant"].to_numpy(dtype=bool)
+                ],
+            )
+            q_axis.axhline(threshold, color=SIGNIFICANT_COLOR, linestyle=":", linewidth=1)
+            q_axis.set_ylabel("-log10 q")
+            q_axis.grid(axis="x", visible=False)
+
+            # One column per residue number, so gaps in the numbering stay empty.
+            first, last = int(orders.min()), int(orders.max())
+            strip = np.full((len(features), last - first + 1), np.nan)
+            for index, feature in enumerate(features):
+                values = chain_df[f"{feature}_wasserstein"].to_numpy(dtype=float)
+                strip[index, orders - first] = values
+            finite = strip[np.isfinite(strip)]
+            cmap = plt.get_cmap("viridis").with_extremes(bad="white")
+            image = strip_axis.imshow(
+                strip,
+                aspect="auto",
+                cmap=cmap,
+                interpolation="nearest",
+                extent=[first - 0.5, last + 0.5, len(features) - 0.5, -0.5],
+                vmin=0.0,
+                vmax=float(finite.max()) if finite.size and finite.max() > 0 else 1.0,
+            )
+            strip_axis.set_yticks(range(len(features)), features, fontsize=8)
+            strip_axis.grid(False)
+            fig.colorbar(
+                image, ax=strip_axis, fraction=0.024, pad=0.02, label="Wasserstein\n(scaled)"
+            )
+
+            energy_axis.set_xlim(first - 0.6, last + 0.6)
+            for axis in (energy_axis, q_axis):
+                axis.grid(alpha=0.3)
+                axis.tick_params(labelbottom=False)
+            strip_axis.set_xlabel("Residue")
+            self.apply_residue_ticks(strip_axis)
+
+        fig.suptitle(title, fontsize=14, fontweight="bold")
         return fig

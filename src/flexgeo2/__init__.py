@@ -3,12 +3,14 @@
 from flexgeo2.config import (
     AnalysisConfig,
     ClusteringConfig,
+    ComparisonConfig,
     FeatureConfig,
     OutputConfig,
     ReferenceConfig,
 )
 from flexgeo2.models import (
     AnalysisResult,
+    ComparisonResult,
     DistanceResult,
     OutputArtifacts,
     ResidueClusteringResult,
@@ -21,6 +23,8 @@ __all__ = [
     "AnalysisConfig",
     "AnalysisResult",
     "ClusteringConfig",
+    "ComparisonConfig",
+    "ComparisonResult",
     "DistanceResult",
     "FeatureConfig",
     "FlexGeo2App",

@@ -120,6 +120,13 @@ class GeometryService:
             raise ValueError(f"No residues found for requested chain(s): {', '.join(chains)}")
         return filtered
 
+    @staticmethod
+    def filter_models(df, models: list[int] | None):
+        """Rows of the given MODEL numbers; all rows when ``models`` is None."""
+        if models is None:
+            return df
+        return df[df["model"].isin(models)].reset_index(drop=True)
+
     def normalize(self, df):
         # Melodia's row index ("id") and file-name code ("code") carry no information.
         normalised = df.drop(columns=["id", "code"], errors="ignore")

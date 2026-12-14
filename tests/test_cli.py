@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from flexgeo2.cli.main import build_config, build_parser, main, parse_args
-from flexgeo2.config import FeatureConfig
+from flexgeo2.config import ComparisonConfig, FeatureConfig
 from flexgeo2.geometry import GeometryService
 
 
@@ -164,6 +164,10 @@ def test_main_reports_missing_dependency_without_traceback(
         (["--reference-model", "0"], "Reference model '0' was not found"),
         (["--chain", "Z"], "Chain(s) not found in the input: Z"),
         (["--cluster-residue-range", "8-12"], "8-12 on chain 'A' is incomplete"),
+        (["--models", "1-5"], "Model(s) 4-5 not found in the input ensemble"),
+        (["--compare-models", "1-3"], "same models of the same file"),
+        (["--compare-models", "2-3", "--block-size", "2"], "Too few blocks (3)"),
+        (["--compare-pdb", "missing.pdb"], "Comparison PDB file not found"),
     ],
 )
 def test_main_validates_before_running_melodia(
@@ -314,3 +318,91 @@ def test_main_warns_once_about_unscaled_features(
     assert err.count("warning") == 1
     assert err.startswith("flexgeo2: warning: 3 features (curvature, torsion, writhing) are ")
     assert "--scaling zscore" in err
+
+
+def test_comparison_options_map_to_the_comparison_config() -> None:
+    args = build_parser().parse_args(
+        ["ensemble.pdb", "--models", "1-20", "--compare-pdb", "other.pdb"]
+        + ["--compare-models", "21-30", "--compare-models", "35,40"]
+        + ["--n-permutations", "199", "--block-size", "5", "--fdr-alpha", "0.1"]
+        + ["--seed", "3"]
+    )
+
+    config = build_config(args)
+
+    assert config.models == ["1-20"]
+    assert config.comparison == ComparisonConfig(
+        pdb_file=Path("other.pdb"),
+        models=["21-30", "35,40"],
+        n_permutations=199,
+        block_size=5,
+        fdr_alpha=0.1,
+        seed=3,
+    )
+
+
+def test_comparison_options_default_to_the_library_defaults() -> None:
+    config = build_config(build_parser().parse_args(["ensemble.pdb"]))
+    assert config.models is None and config.comparison is None
+
+    config = build_config(build_parser().parse_args(["ensemble.pdb", "--compare-models", "2"]))
+    assert config.comparison == ComparisonConfig(models=["2"])
+
+
+def test_comparison_settings_need_a_second_ensemble(capsys) -> None:
+    with pytest.raises(SystemExit):
+        parse_args(build_parser(), ["ensemble.pdb", "--block-size", "5", "--seed", "1"])
+    assert "--block-size, --seed need(s) --compare-pdb or --compare-models" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--n-permutations", "98"],
+        ["--block-size", "0"],
+        ["--fdr-alpha", "1"],
+        ["--fdr-alpha", "0"],
+        ["--seed", "-1"],
+    ],
+)
+def test_parser_rejects_invalid_comparison_settings(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["ensemble.pdb", "--compare-models", "2", *arguments])
+
+
+def test_main_compares_two_ensembles_end_to_end(tmp_path: Path, capsys) -> None:
+    pytest.importorskip("melodia_py")
+    output_dir = tmp_path / "out"
+    two_state = Path(__file__).parent / "data" / "two_state_switch.pdb"
+
+    exit_code = main(
+        [str(two_state), "--output-dir", str(output_dir), "--scaling", "zscore"]
+        + ["--models", "1-20", "--compare-models", "21-40"]
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert (
+        "Ensemble comparison (A vs B): 4 of 13 tested residues changed (q < 0.05): "
+        "A ALA9 (9.729), A ALA8 (7.275), A ALA10 (0.723)" in out
+    )
+    assert (output_dir / "comparison" / "residues.csv").is_file()
+    assert (output_dir / "comparison" / "profile.png").is_file()
+
+
+def test_main_warns_once_about_overlapping_ensembles(
+    mini_ensemble_pdb: Path, tmp_path: Path, capsys
+) -> None:
+    exit_code = main(
+        [str(mini_ensemble_pdb), "--output-dir", str(tmp_path / "out")]
+        + ["--models", "1-2", "--compare-models", "2-3", "--n-permutations", "99"]
+    )
+
+    err = capsys.readouterr().err
+    assert exit_code == 0
+    assert err == (
+        "flexgeo2: warning: The compared ensembles share model(s) 2; shared models make the "
+        "two ensembles look more alike.\n"
+    )

@@ -9,6 +9,7 @@ from flexgeo2.geometry import is_dmax_detail_column
 from flexgeo2.models import AnalysisResult, OutputArtifacts
 from flexgeo2.plotting import (
     ClusterMapPlotter,
+    ComparisonProfilePlotter,
     DistanceHeatmapPlotter,
     OverviewPlotter,
     ResiduePlotter,
@@ -26,6 +27,7 @@ OUTPUT_SUBDIRS = (
     "clusters",
     "range_clusters",
     "residue_plots",
+    "comparison",
 )
 
 
@@ -88,6 +90,7 @@ class OutputWriter:
         residue_range_cluster_plotter: ResidueRangeClusterPlotter | None = None,
         cluster_map_plotter: ClusterMapPlotter | None = None,
         residue_plotter: ResiduePlotter | None = None,
+        comparison_plotter: ComparisonProfilePlotter | None = None,
     ) -> None:
         self.config = config
         self.overview_plotter = overview_plotter or OverviewPlotter()
@@ -97,6 +100,7 @@ class OutputWriter:
         )
         self.cluster_map_plotter = cluster_map_plotter or ClusterMapPlotter()
         self.residue_plotter = residue_plotter or ResiduePlotter()
+        self.comparison_plotter = comparison_plotter or ComparisonProfilePlotter()
 
     @staticmethod
     def write_distance_matrix_csv(distance_long_df, output_path: str | Path) -> None:
@@ -117,7 +121,14 @@ class OutputWriter:
         range_clusters_dir = (
             output_dir / "range_clusters" if result.residue_range_clustering is not None else None
         )
-        for directory in (geometry_dir, reference_dir, clusters_dir, range_clusters_dir):
+        comparison_dir = output_dir / "comparison" if result.comparison is not None else None
+        for directory in (
+            geometry_dir,
+            reference_dir,
+            clusters_dir,
+            range_clusters_dir,
+            comparison_dir,
+        ):
             if directory is not None:
                 directory.mkdir(parents=True, exist_ok=True)
         chains = list(result.residue_summary_df["chain"].drop_duplicates())
@@ -158,6 +169,10 @@ class OutputWriter:
             ),
             range_cluster_plots_dir=range_clusters_dir,
             residue_plots_dir=output_dir / "residue_plots" if self.config.plot_residues else None,
+            comparison_residues_csv=comparison_dir / "residues.csv" if comparison_dir else None,
+            comparison_profile_plot=(
+                comparison_dir / f"profile.{ext}" if comparison_dir and not per_chain else None
+            ),
         )
 
         result.raw_df.to_csv(artifacts.raw_csv, index=False)
@@ -239,6 +254,30 @@ class OutputWriter:
                 artifacts.range_cluster_plots_dir,
                 names,
             )
+
+        if result.comparison is not None:
+            comparison = result.comparison
+            comparison.residues_df.to_csv(artifacts.comparison_residues_csv, index=False)
+            residues_df = comparison.residues_df
+            compared = {chain: names.get(chain) for chain in residues_df["chain"].drop_duplicates()}
+            # Residues only in ensemble B may be on a chain A does not have.
+            compared = {
+                chain: name if name is not None else sanitize_chain_id(chain)
+                for chain, name in compared.items()
+            }
+            features = tuple(result._run_config().features.names)
+            for figure_chains, path in self._figures(
+                comparison_dir, "profile", compared, per_chain
+            ):
+                self.comparison_plotter.plot(
+                    _in_chains(residues_df, figure_chains),
+                    path,
+                    features=features,
+                    fdr_alpha=comparison.config.fdr_alpha,
+                    title=comparison.title,
+                )
+                if per_chain:
+                    artifacts.per_chain_plots.append(path)
 
         if artifacts.residue_plots_dir is not None:
             artifacts.residue_plots_dir.mkdir(parents=True, exist_ok=True)

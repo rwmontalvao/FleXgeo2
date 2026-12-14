@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flexgeo2.config import AnalysisConfig, PathLike
+from flexgeo2.config import AnalysisConfig, ComparisonConfig, PathLike
 from flexgeo2.features import FittedScaler
 
 if TYPE_CHECKING:
@@ -67,6 +67,48 @@ class ResidueRangeClusteringResult:
 
 
 @dataclass(slots=True)
+class ComparisonResult:
+    """Ensemble A against ensemble B, residue by residue (see ``flexgeo2.comparison``).
+
+    - ``residues_df``: one row per residue of either ensemble
+      (``comparison/residues.csv``): the models compared (``n_a``, ``n_b``), whether it
+      was ``tested``, the energy distance, p- and q-value, ``significant``, and per
+      feature the Wasserstein distance and mean shift (B - A) in scaled units.
+      ``significant`` is a nullable boolean. Untested residues have empty statistics,
+      ``significant`` missing (``<NA>``: not assessed, not unchanged) and an
+      ``untested_reason``.
+    - ``untested_df``: the residues that were not tested, with the reason.
+    - ``label_a``, ``label_b``: the two ensembles, e.g. ``"ens.pdb models 1-20"``.
+    - ``models_a``, ``models_b``: their MODEL numbers.
+    - ``config``: the comparison options; ``scaler``: the feature scaler fitted on both
+      ensembles pooled.
+    """
+
+    residues_df: pd.DataFrame
+    untested_df: pd.DataFrame
+    label_a: str
+    label_b: str
+    models_a: list[int]
+    models_b: list[int]
+    config: ComparisonConfig
+    scaler: FittedScaler
+
+    @property
+    def significant_df(self) -> pd.DataFrame:
+        """Residues that changed, largest energy distance first."""
+        rows = self.residues_df[self.residues_df["significant"].fillna(False).astype(bool)]
+        return rows.sort_values("energy_distance", ascending=False, kind="stable")
+
+    @property
+    def n_tested(self) -> int:
+        return int(self.residues_df["tested"].sum())
+
+    @property
+    def title(self) -> str:
+        return f"Ensemble comparison: {self.label_a} (A) vs {self.label_b} (B)"
+
+
+@dataclass(slots=True)
 class OutputArtifacts:
     raw_csv: Path | None = None
     residue_summary_csv: Path | None = None
@@ -84,6 +126,8 @@ class OutputArtifacts:
     range_cluster_assignments_csv: Path | None = None
     range_cluster_summary_csv: Path | None = None
     range_cluster_plots_dir: Path | None = None
+    comparison_residues_csv: Path | None = None
+    comparison_profile_plot: Path | None = None
     readme: Path | None = None
     run_manifest: Path | None = None
     # Above MAX_CHAINS_PER_FIGURE chains, the overview, heatmap and cluster map are
@@ -105,8 +149,8 @@ class AnalysisResult:
       written when the input has more than one chain).
     - ``overall_model_summary_df``: one row per model, all chains together
       (``geometry/models.csv``).
-    - ``distance_result``, ``residue_clustering``, ``residue_range_clustering``: results
-      of the optional analyses, ``None`` when they did not run.
+    - ``distance_result``, ``residue_clustering``, ``residue_range_clustering``,
+      ``comparison``: results of the optional analyses, ``None`` when they did not run.
     - ``config``: the configuration of the run; ``outputs``: the files written, if any.
     - ``scaler``: the feature scaler fitted on the ensemble (center and scale per feature,
       in transformed units); identity with the default settings.
@@ -123,6 +167,7 @@ class AnalysisResult:
     config: AnalysisConfig | None = None
     outputs: OutputArtifacts | None = None
     scaler: FittedScaler | None = None
+    comparison: ComparisonResult | None = None
 
     def save(self, output_dir: PathLike, overwrite: bool = False) -> OutputArtifacts:
         """Write the output folder for this result: tables, figures, README.md, run.json.
@@ -149,8 +194,9 @@ class AnalysisResult:
     # flexgeo2.save_figure() to get the same editable fonts as the files FleXgeo2 writes.
 
     def plot_overview(self, chains: str | list[str] | None = None) -> Figure:
-        """Curvature, torsion, dmax and, when they ran, clusters per residue and distance to
-        the reference along the sequence (``overview.png``), for all or the given chains."""
+        """Curvature, torsion, dmax and, when they ran, clusters per residue, distance to
+        the reference and energy distance to ensemble B along the sequence
+        (``overview.png``), for all or the given chains."""
         from flexgeo2.plotting import OverviewPlotter
 
         config = self._run_config()
@@ -183,6 +229,19 @@ class AnalysisResult:
         return ClusterMapPlotter().render(
             self._in_chains(clustering.summary_df, chains),
             self._in_chains(clustering.assignments_df, chains),
+        )
+
+    def plot_comparison(self, chains: str | list[str] | None = None) -> Figure:
+        """Energy distance, -log10 q and per-feature Wasserstein distance along the
+        sequence (``comparison/profile.png``). Needs a run with an ensemble comparison."""
+        from flexgeo2.plotting import ComparisonProfilePlotter
+
+        comparison = self._needs(self.comparison, "an ensemble comparison (comparison=...)")
+        return ComparisonProfilePlotter().render(
+            self._in_chains(comparison.residues_df, chains),
+            features=tuple(self._run_config().features.names),
+            fdr_alpha=comparison.config.fdr_alpha,
+            title=comparison.title,
         )
 
     def plot_residue(self, residue: str | int) -> Figure:
@@ -263,7 +322,8 @@ class AnalysisResult:
         return df[df["chain"].isin(chains)]
 
     def _overview_extras(self) -> dict:
-        """The optional overview panels: clusters per residue, distance to the reference."""
+        """The optional overview panels: clusters per residue, distance to the reference,
+        energy distance to ensemble B."""
         return {
             "cluster_summary_df": (
                 self.residue_clustering.summary_df if self.residue_clustering else None
@@ -271,6 +331,7 @@ class AnalysisResult:
             "distance_summary_df": (
                 self.distance_result.summary_df if self.distance_result else None
             ),
+            "comparison_df": self.comparison.residues_df if self.comparison else None,
         }
 
     def _residue_plot_inputs(self, chain, order: int):
