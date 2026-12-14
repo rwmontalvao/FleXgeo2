@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from flexgeo2.cli.main import build_config, build_parser, main, parse_args
-from flexgeo2.config import ComparisonConfig, FeatureConfig
+from flexgeo2.config import ClusteringConfig, ComparisonConfig, FeatureConfig
 from flexgeo2.geometry import GeometryService
 
 
@@ -336,14 +336,15 @@ def test_comparison_options_map_to_the_comparison_config() -> None:
         models=["21-30", "35,40"],
         n_permutations=199,
         block_size=5,
-        fdr_alpha=0.1,
-        seed=3,
     )
+    # Shared with the residue coupling.
+    assert (config.seed, config.fdr_alpha) == (3, 0.1)
 
 
 def test_comparison_options_default_to_the_library_defaults() -> None:
     config = build_config(build_parser().parse_args(["ensemble.pdb"]))
     assert config.models is None and config.comparison is None
+    assert (config.seed, config.fdr_alpha) == (0, 0.05)
 
     config = build_config(build_parser().parse_args(["ensemble.pdb", "--compare-models", "2"]))
     assert config.comparison == ComparisonConfig(models=["2"])
@@ -351,10 +352,31 @@ def test_comparison_options_default_to_the_library_defaults() -> None:
 
 def test_comparison_settings_need_a_second_ensemble(capsys) -> None:
     with pytest.raises(SystemExit):
-        parse_args(build_parser(), ["ensemble.pdb", "--block-size", "5", "--seed", "1"])
-    assert "--block-size, --seed need(s) --compare-pdb or --compare-models" in (
+        parse_args(build_parser(), ["ensemble.pdb", "--block-size", "5", "--n-permutations", "99"])
+    assert "--n-permutations, --block-size need(s) --compare-pdb or --compare-models" in (
         capsys.readouterr().err
     )
+    # Comparison-only even with --couple-residues, which has --coupling-n-permutations.
+    with pytest.raises(SystemExit):
+        parse_args(build_parser(), ["ensemble.pdb", "--couple-residues", "--block-size", "5"])
+    assert "--block-size need(s) --compare-pdb or --compare-models" in capsys.readouterr().err
+
+
+def test_seed_and_fdr_alpha_need_a_comparison_or_the_coupling(capsys) -> None:
+    with pytest.raises(SystemExit):
+        parse_args(build_parser(), ["ensemble.pdb", "--seed", "1", "--fdr-alpha", "0.1"])
+    assert (
+        "--fdr-alpha, --seed need(s) --compare-pdb, --compare-models or --couple-residues"
+        in capsys.readouterr().err
+    )
+
+    # Without a second ensemble, they work for the coupling.
+    args = parse_args(
+        build_parser(), ["ensemble.pdb", "--couple-residues", "--seed", "4", "--fdr-alpha", "0.1"]
+    )
+    config = build_config(args)
+    assert config.comparison is None
+    assert (config.seed, config.fdr_alpha) == (4, 0.1)
 
 
 @pytest.mark.parametrize(
@@ -406,3 +428,59 @@ def test_main_warns_once_about_overlapping_ensembles(
         "flexgeo2: warning: The compared ensembles share model(s) 2; shared models make the "
         "two ensembles look more alike.\n"
     )
+
+
+# --- residue coupling ---
+
+
+def test_coupling_options_map_to_the_clustering_config() -> None:
+    args = parse_args(
+        build_parser(),
+        ["ensemble.pdb", "--couple-residues", "--coupling-noise", "label"]
+        + ["--coupling-permutation", "circular", "--coupling-n-permutations", "199"]
+        + ["--coupling-min-ami", "0.5", "--coupling-min-separation", "2"],
+    )
+    clustering = build_config(args).clustering
+    assert clustering == ClusteringConfig(
+        cluster_residues=True,
+        couple_residues=True,
+        coupling_noise="label",
+        coupling_permutation="circular",
+        coupling_n_permutations=199,
+        coupling_min_ami=0.5,
+        coupling_min_separation=2,
+    )
+
+
+def test_couple_residues_implies_cluster_residues_with_library_defaults() -> None:
+    clustering = build_config(parse_args(build_parser(), ["e.pdb", "--couple-residues"])).clustering
+    assert clustering == ClusteringConfig(cluster_residues=True, couple_residues=True)
+    assert build_config(parse_args(build_parser(), ["e.pdb"])).clustering == ClusteringConfig()
+
+
+def test_coupling_options_need_couple_residues(capsys) -> None:
+    with pytest.raises(SystemExit):
+        parse_args(
+            build_parser(),
+            ["ensemble.pdb", "--cluster-residues", "--coupling-min-ami", "0.5"]
+            + ["--coupling-n-permutations", "199"],
+        )
+    assert "--coupling-n-permutations, --coupling-min-ami need(s) --couple-residues" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--coupling-noise", "keep"],
+        ["--coupling-permutation", "block"],
+        ["--coupling-n-permutations", "98"],
+        ["--coupling-min-ami", "1.5"],
+        ["--coupling-min-ami", "-0.1"],
+        ["--coupling-min-separation", "0"],
+    ],
+)
+def test_parser_rejects_invalid_coupling_settings(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["ensemble.pdb", "--couple-residues", *arguments])

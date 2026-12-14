@@ -17,6 +17,13 @@ three_state_switch.pdb
     The same helix with residue 8 in one of three states: alpha (all helix), beta or
     left-handed helix (alpha-L). Polyproline II was tried as the third state but sits
     too close to alpha in curvature/torsion at the switch for robust clustering.
+
+two_switch_independent.pdb, two_switch_coupled.pdb
+    A 30-residue helix with two switch residues, 8 and 22, each alpha or beta, in 100
+    models: the residue-coupling fixtures (the generator of notebook 08). In each model
+    residue 8 is beta with probability 0.5; residue 22 copies residue 8's state with
+    probability p_copy and is otherwise random. Independent: p_copy 0, so the two
+    switches are unrelated. Coupled: p_copy 0.9.
 """
 
 from __future__ import annotations
@@ -44,6 +51,13 @@ TWO_STATE = {
     "seed": 0,
 }
 THREE_STATE = dict(TWO_STATE)
+TWO_SWITCH = {
+    "n_models": 100,
+    "n_residues": 30,
+    "sites": (8, 22),
+    "noise_deg": 2.0,
+    "seed": 1,
+}
 
 
 def place_atom(a, b, c, bond: float, angle: float, torsion: float) -> np.ndarray:
@@ -165,10 +179,45 @@ def generate_three_state(params: dict = THREE_STATE) -> list[str]:
     return pdb_lines(switch_ensemble(switches, params), state_remarks(switches, params))
 
 
+def two_switch_ensemble(
+    n_models=100, n_residues=30, sites=(8, 22), p_copy=0.0, noise_deg=2.0, seed=0
+) -> tuple[list[str], np.ndarray]:
+    """PDB lines and the (n_models, 2) states (1 = beta) of the two switch sites.
+
+    Copied from notebook 08 (which drew the same numbers): keep the order of the random
+    draws, or the fixtures change.
+    """
+    rng = np.random.default_rng(seed)
+    models, states = [], []
+    for _ in range(n_models):
+        s1 = rng.random() < 0.5
+        s2 = s1 if rng.random() < p_copy else rng.random() < 0.5
+        phi = np.full(n_residues, HELIX_PHI_PSI[0])
+        psi = np.full(n_residues, HELIX_PHI_PSI[1])
+        for site, beta in zip(sites, (s1, s2), strict=True):
+            if beta:
+                phi[site - 1], psi[site - 1] = BETA_PHI_PSI
+        phi += rng.normal(0, noise_deg, n_residues)
+        psi += rng.normal(0, noise_deg, n_residues)
+        backbone = build_backbone(phi, psi)
+        check_backbone(backbone, phi, psi)
+        models.append(backbone)
+        states.append((int(s1), int(s2)))
+    remarks = {"sites": f"{sites[0]} {sites[1]}", "p_copy": p_copy, "seed": seed}
+    return pdb_lines(models, remarks), np.array(states)
+
+
+def generate_two_switch(p_copy: float, params: dict = TWO_SWITCH) -> list[str]:
+    lines, _ = two_switch_ensemble(p_copy=p_copy, **params)
+    return lines
+
+
 def main() -> None:
     for name, generate in (
         ("two_state_switch.pdb", generate_two_state),
         ("three_state_switch.pdb", generate_three_state),
+        ("two_switch_independent.pdb", lambda: generate_two_switch(0.0)),
+        ("two_switch_coupled.pdb", lambda: generate_two_switch(0.9)),
     ):
         output = DATA_DIR / name
         output.write_text("\n".join(generate()) + "\n")

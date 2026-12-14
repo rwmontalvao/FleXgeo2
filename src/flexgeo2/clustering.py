@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from flexgeo2.config import DEFAULT_FEATURES, FeatureConfig
+from flexgeo2.config import DEFAULT_FEATURES, ClusteringConfig, FeatureConfig
 from flexgeo2.geometry import statistics_features
 
 if TYPE_CHECKING:
     from flexgeo2.features import FittedScaler
+    from flexgeo2.models import ResidueCouplingResult
 
 # Per-residue cluster assignments keep the row keys and the raw curvature and torsion
 # (plus any other clustered feature); the other descriptors are in
@@ -315,3 +316,42 @@ class ClusteringService:
         )
         summary_df = pd.DataFrame(summary_rows).sort_values(["chain", "range_start"])
         return assignments_df, summary_df
+
+    def couple_residues(
+        self,
+        assignments_df,
+        config: ClusteringConfig | None = None,
+        features: FeatureConfig | None = None,
+        seed: int = 0,
+        fdr_alpha: float = 0.05,
+    ) -> ResidueCouplingResult:
+        """Which residues change cluster together, from ``cluster_residues``' assignments.
+
+        Uses the ``coupling_*`` settings of ``config``; see ``flexgeo2.coupling``.
+        """
+        from flexgeo2.coupling import residue_coupling
+        from flexgeo2.models import ResidueCouplingResult
+
+        config = config if config is not None else ClusteringConfig(couple_residues=True)
+        features = features if features is not None else FeatureConfig()
+        residues_df, pairs_df, modules_df, n_used = residue_coupling(
+            assignments_df,
+            features=features.names,
+            noise=config.coupling_noise,
+            permutation=config.coupling_permutation,
+            n_permutations=config.coupling_n_permutations,
+            min_ami=config.coupling_min_ami,
+            min_separation=config.coupling_min_separation,
+            seed=seed,
+            fdr_alpha=fdr_alpha,
+        )
+        return ResidueCouplingResult(
+            residues_df=residues_df,
+            pairs_df=pairs_df,
+            modules_df=modules_df,
+            config=config,
+            n_models=int(assignments_df["model"].nunique()),
+            n_permutations_used=n_used,
+            seed=seed,
+            fdr_alpha=fdr_alpha,
+        )

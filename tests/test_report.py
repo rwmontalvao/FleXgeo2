@@ -75,6 +75,9 @@ def full_run(
             str(second_ensemble),
             "--n-permutations",
             "99",
+            "--couple-residues",
+            "--coupling-n-permutations",
+            "99",
         ]
     )
     assert exit_code == 0
@@ -117,6 +120,16 @@ PER_CHAIN_FIGURES = {
     "clusters/clusters_<chain>.png",
     "comparison/profile_<chain>.png",
 }
+
+
+def test_readme_notes_when_too_few_residues_can_be_coupled(full_run: Path) -> None:
+    # Three models: every residue has one cluster or none, so nothing can be coupled.
+    readme = (full_run / "README.md").read_text()
+    assert "- 0 of 20 residues have two or more clusters." in readme
+    assert "Coupling needs at least two residues with two or more clusters" in readme
+    assert "undefined geometry in every model: A:1, A:10, B:1, B:10" in readme
+    manifest = json.loads((full_run / "run.json").read_text())["coupling"]
+    assert manifest["pairs"] == 0 and manifest["n_permutations_used"] == 0
 
 
 def test_readme_describes_every_output_that_was_written(full_run: Path) -> None:
@@ -218,6 +231,12 @@ def test_manifest_records_inputs_parameters_and_versions(
         "cluster_residue_ranges": ["2-5"],
         "min_cluster_size": 2,
         "min_samples": None,
+        "couple_residues": True,
+        "coupling_noise": "drop",
+        "coupling_permutation": "shuffle",
+        "coupling_n_permutations": 99,
+        "coupling_min_ami": 0.3,
+        "coupling_min_separation": 4,
     }
     # min_samples was not given: it defaults to 5, or min_cluster_size if smaller.
     assert manifest["hdbscan"] == {
@@ -229,6 +248,9 @@ def test_manifest_records_inputs_parameters_and_versions(
     assert parameters["output"]["distance_matrices"] is True
     assert manifest["flexgeo2_version"] == metadata.version("FleXgeo2")
     assert manifest["environment"]["packages"]["FleXgeo2"] == metadata.version("FleXgeo2")
+    # The comparison's statistics and the coupling's AMI depend on these.
+    for package in ("scipy", "scikit-learn"):
+        assert manifest["environment"]["packages"][package] == metadata.version(package)
     assert datetime.fromisoformat(manifest["created_utc"]).tzinfo is not None
 
 

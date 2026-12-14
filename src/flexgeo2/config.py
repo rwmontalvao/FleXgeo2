@@ -20,6 +20,10 @@ DEFAULT_FEATURES = ("curvature", "torsion")
 TORSION_TRANSFORMS = ("none", "arctan")
 SCALINGS = ("none", "zscore", "robust")
 
+# Residue coupling: what to do with HDBSCAN noise, and how to permute the labels.
+COUPLING_NOISE = ("drop", "label")
+COUPLING_PERMUTATIONS = ("shuffle", "circular")
+
 
 @dataclass(slots=True)
 class FeatureConfig:
@@ -62,7 +66,9 @@ class ComparisonConfig:
 
     Ensemble A is the input file (the models chosen with ``AnalysisConfig.models``).
     Ensemble B is ``pdb_file``, or the input file when it is None, restricted to
-    ``models``; give at least one of the two.
+    ``models``; give at least one of the two. The seed and the FDR level are
+    ``AnalysisConfig.seed`` and ``AnalysisConfig.fdr_alpha``, shared with the residue
+    coupling.
     """
 
     pdb_file: PathLike | None = None
@@ -72,9 +78,6 @@ class ComparisonConfig:
     # Consecutive models permuted together; 1 for independent models (NMR), at least the
     # autocorrelation time in frames for MD.
     block_size: int = 1
-    # A residue has changed when its Benjamini-Hochberg q-value is below fdr_alpha.
-    fdr_alpha: float = 0.05
-    seed: int = 0
 
 
 @dataclass(slots=True)
@@ -87,6 +90,29 @@ class ClusteringConfig:
     min_cluster_size: int | None = None
     # None: 5, or min_cluster_size if smaller.
     min_samples: int | None = None
+
+    # Residue coupling (see flexgeo2.coupling): which residues change cluster together.
+    # Needs per-residue clustering, which it turns on. Its seed and FDR level are
+    # AnalysisConfig.seed and AnalysisConfig.fdr_alpha.
+    couple_residues: bool = False
+    # "drop": leave out, per pair, the models that are noise at either residue.
+    # "label": treat noise as a state of its own.
+    coupling_noise: str = "drop"
+    # "shuffle" for independent models (NMR); "circular" shifts for MD frames in time
+    # order, which keep each residue's autocorrelation.
+    coupling_permutation: str = "shuffle"
+    coupling_n_permutations: int = 999
+    # A significant pair is an edge of the module graph when its AMI is at least this...
+    coupling_min_ami: float = 0.3
+    # ...and its residues are at least this far apart in sequence (or in different
+    # chains): the curvature and torsion windows of neighbours overlap, which couples
+    # them trivially.
+    coupling_min_separation: int = 4
+
+    @property
+    def clusters_residues(self) -> bool:
+        """Whether per-residue clustering runs: asked for, or needed by the coupling."""
+        return self.cluster_residues or self.couple_residues
 
 
 @dataclass(slots=True)
@@ -124,3 +150,8 @@ class AnalysisConfig:
     # None means all. Applies to the whole run.
     models: list[str] | None = None
     comparison: ComparisonConfig | None = None
+    # Shared by the ensemble comparison and the residue coupling: the seed of their
+    # permutations (the same seed gives the same results) and the false discovery rate:
+    # a test is significant when its Benjamini-Hochberg q-value is below fdr_alpha.
+    seed: int = 0
+    fdr_alpha: float = 0.05

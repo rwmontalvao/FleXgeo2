@@ -7,6 +7,8 @@ import warnings
 from pathlib import Path
 
 from flexgeo2.config import (
+    COUPLING_NOISE,
+    COUPLING_PERMUTATIONS,
     DEFAULT_FEATURES,
     FEATURE_NAMES,
     PLOT_FORMATS,
@@ -30,7 +32,18 @@ from flexgeo2.validation import (
 )
 
 # Comparison settings that mean nothing without a second ensemble.
-_COMPARISON_SETTINGS = ("n_permutations", "block_size", "fdr_alpha", "seed")
+_COMPARISON_SETTINGS = ("n_permutations", "block_size")
+# Settings shared by the comparison and the coupling: they need one of the two.
+_SHARED_SETTINGS = ("fdr_alpha", "seed")
+# Coupling settings that mean nothing without --couple-residues.
+_COUPLING_SETTINGS = (
+    "coupling_noise",
+    "coupling_permutation",
+    "coupling_n_permutations",
+    "coupling_min_ami",
+    "coupling_min_separation",
+)
+_DEFAULT_ANALYSIS = AnalysisConfig(pdb_file="")
 
 
 def fraction_in_unit_interval(value: str) -> float:
@@ -74,6 +87,20 @@ def fraction_open_unit_interval(value: str) -> float:
     if not (0.0 < fraction < 1.0):
         raise argparse.ArgumentTypeError("must be a number between 0 and 1 (exclusive).")
     return fraction
+
+
+def fraction_closed_unit_interval(value: str) -> float:
+    try:
+        fraction = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number between 0 and 1.") from exc
+    if not (0.0 <= fraction <= 1.0):
+        raise argparse.ArgumentTypeError("must be a number between 0 and 1.")
+    return fraction
+
+
+def _option(name: str) -> str:
+    return "--" + name.replace("_", "-")
 
 
 def feature_list(value: str) -> tuple[str, ...]:
@@ -246,14 +273,18 @@ def build_parser() -> argparse.ArgumentParser:
             "at least the autocorrelation time in frames. Default: 1"
         ),
     )
-    comparison_group.add_argument(
+    statistics_group = parser.add_argument_group(
+        "permutation tests",
+        "Shared by the ensemble comparison and the residue coupling.",
+    )
+    statistics_group.add_argument(
         "--fdr-alpha",
         type=fraction_open_unit_interval,
         default=None,
-        help="A residue has changed when its Benjamini-Hochberg q-value is below this. "
-        "Default: 0.05",
+        help="A test is significant (a residue changed, a pair is coupled) when its "
+        "Benjamini-Hochberg q-value is below this. Default: 0.05",
     )
-    comparison_group.add_argument(
+    statistics_group.add_argument(
         "--seed",
         type=int_at_least(0),
         default=None,
@@ -276,6 +307,50 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="HDBSCAN min_samples: larger values label more models as noise. Default: 5, "
         "or --cluster-min-size if smaller.",
+    )
+    coupling_group = parser.add_argument_group(
+        "residue coupling",
+        "Which residues change cluster together: adjusted mutual information between "
+        "per-residue cluster labels, permutation test and Benjamini-Hochberg FDR.",
+    )
+    coupling_group.add_argument(
+        "--couple-residues",
+        action="store_true",
+        help="Find coupled residues and modules (coupling/). Implies --cluster-residues.",
+    )
+    coupling_group.add_argument(
+        "--coupling-noise",
+        choices=COUPLING_NOISE,
+        default=None,
+        help="drop: leave out, per pair, the models that are noise at either residue; "
+        "label: treat noise as a state of its own. Default: drop",
+    )
+    coupling_group.add_argument(
+        "--coupling-permutation",
+        choices=COUPLING_PERMUTATIONS,
+        default=None,
+        help="shuffle for independent models (NMR); circular shifts for MD frames in time "
+        "order (at most models - 1 shifts). Default: shuffle",
+    )
+    coupling_group.add_argument(
+        "--coupling-n-permutations",
+        type=int_at_least(MIN_PERMUTATIONS),
+        default=None,
+        help="Permutations for the coupling p-values. Default: 999",
+    )
+    coupling_group.add_argument(
+        "--coupling-min-ami",
+        type=fraction_closed_unit_interval,
+        default=None,
+        help="Smallest AMI for a significant pair to join a module. Default: 0.3",
+    )
+    coupling_group.add_argument(
+        "--coupling-min-separation",
+        type=int_at_least(1),
+        default=None,
+        help="Smallest sequence separation |i - j| for a pair to join a module (pairs in "
+        "different chains always can): neighbours are coupled trivially because their "
+        "curvature and torsion windows overlap. Default: 4",
     )
     parser.add_argument(
         "--cluster-residue-range",
@@ -328,11 +403,17 @@ def build_config(args: argparse.Namespace) -> AnalysisConfig:
             pdb_model_id=args.reference_pdb_model,
         )
 
+    coupling = {
+        name: getattr(args, name) for name in _COUPLING_SETTINGS if getattr(args, name) is not None
+    }
     clustering = ClusteringConfig(
-        cluster_residues=args.cluster_residues,
+        # --couple-residues implies --cluster-residues.
+        cluster_residues=args.cluster_residues or args.couple_residues,
         cluster_residue_ranges=args.cluster_residue_ranges or [],
         min_cluster_size=args.cluster_min_size,
         min_samples=args.cluster_min_samples,
+        couple_residues=args.couple_residues,
+        **coupling,
     )
 
     output = OutputConfig(
@@ -374,6 +455,8 @@ def build_config(args: argparse.Namespace) -> AnalysisConfig:
         output=output,
         models=args.models or None,
         comparison=comparison,
+        seed=args.seed if args.seed is not None else _DEFAULT_ANALYSIS.seed,
+        fdr_alpha=args.fdr_alpha if args.fdr_alpha is not None else _DEFAULT_ANALYSIS.fdr_alpha,
     )
 
 
@@ -394,14 +477,21 @@ def parse_args(parser: argparse.ArgumentParser, argv: list[str] | None = None):
         parser.error("--reference-pdb-model requires --reference-pdb.")
     if args.distance_matrices and args.reference_model is None and args.reference_pdb is None:
         parser.error("--distance-matrices requires --reference-model or --reference-pdb.")
-    if args.compare_pdb is None and not args.compare_models:
-        given = [
-            "--" + name.replace("_", "-")
-            for name in _COMPARISON_SETTINGS
-            if getattr(args, name) is not None
-        ]
+    comparing = args.compare_pdb is not None or bool(args.compare_models)
+    if not comparing:
+        given = [_option(name) for name in _COMPARISON_SETTINGS if getattr(args, name) is not None]
         if given:
             parser.error(f"{', '.join(given)} need(s) --compare-pdb or --compare-models.")
+    if not comparing and not args.couple_residues:
+        given = [_option(name) for name in _SHARED_SETTINGS if getattr(args, name) is not None]
+        if given:
+            parser.error(
+                f"{', '.join(given)} need(s) --compare-pdb, --compare-models or --couple-residues."
+            )
+    if not args.couple_residues:
+        given = [_option(name) for name in _COUPLING_SETTINGS if getattr(args, name) is not None]
+        if given:
+            parser.error(f"{', '.join(given)} need(s) --couple-residues.")
     return args
 
 

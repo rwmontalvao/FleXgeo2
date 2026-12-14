@@ -134,8 +134,9 @@ model numbers, so results and scripts written for it need updating: see
     are not the defaults.
 - **Ensemble-vs-ensemble comparison** (`AnalysisConfig.comparison`, a
   `ComparisonConfig`): `--compare-pdb PATH` and/or `--compare-models 21-40` give ensemble
-  B; `--n-permutations` (999), `--block-size` (1), `--fdr-alpha` (0.05) and `--seed` (0)
-  set the test. Without these options nothing changes.
+  B; `--n-permutations` (999) and `--block-size` (1) set the test. `--fdr-alpha` (0.05)
+  and `--seed` (0) are `AnalysisConfig.fdr_alpha` and `AnalysisConfig.seed`, shared with
+  the residue coupling. Without these options nothing changes.
   - Per residue, the energy distance (V-statistic) between the two ensembles' feature
     distributions, with the features transformed and scaled as for dmax and the scaler
     fitted on both ensembles pooled. Residues are matched on chain and residue number.
@@ -153,8 +154,8 @@ model numbers, so results and scripts written for it need updating: see
     and `untested_reason`), `comparison/profile.png`, and an energy-distance panel on
     `overview.png`. README.md lists the changed and the untested residues and the
     permutation settings; the terminal summary has one line; `run.json` records the
-    options, both ensembles' models, B's checksum and the pooled scaler under
-    `comparison`.
+    options, both ensembles' models, B's checksum, the seed, the FDR level and the pooled
+    scaler under `comparison` (`seed` and `fdr_alpha` are also top-level parameters).
   - New module `flexgeo2.comparison` (`ComparisonService`, `energy_statistics`,
     `block_permutations`), `ComparisonResult` in `AnalysisResult.comparison`, and
     `AnalysisResult.plot_comparison()`.
@@ -162,6 +163,46 @@ model numbers, so results and scripts written for it need updating: see
     change exactly residues 8-11; models 1-10 against 11-20 change none.
   - Same-file ensembles must not be identical; shared models give a warning. Each
     ensemble needs at least 2 models and the two together at least 4 blocks.
+- **Residue coupling** (`ClusteringConfig.couple_residues`): `--couple-residues` finds
+  which residues change cluster together across models, from per-residue clustering
+  (which it turns on). It is the superposition-free counterpart of a dynamical
+  cross-correlation map, and also detects non-linear and multi-state relationships.
+  Without it nothing changes.
+  - For every pair of residues with two or more clusters: the mutual information of
+    their cluster labels, tested by permuting one residue's labels
+    (`--coupling-permutation shuffle` for independent models, `circular` shifts for MD
+    frames in time order; `--coupling-n-permutations`, default 999), with the adjusted
+    mutual information (AMI) as the effect size and Benjamini-Hochberg FDR over all tested
+    pairs. `--seed` and `--fdr-alpha` are shared with the ensemble comparison and now work
+    without a second ensemble.
+  - `--coupling-noise drop` (default) leaves out, per pair, the models that are noise at
+    either residue; `label` treats noise as a state. Models where a residue is undefined
+    are left out in both modes.
+  - Coupled modules are the connected components of the graph of significant pairs with
+    AMI >= `--coupling-min-ami` (0.3) that are at least `--coupling-min-separation` (4)
+    residues apart or in different chains: neighbouring residues are coupled trivially
+    because their curvature and torsion windows overlap.
+  - Residues with fewer than 2 clusters are listed with the reason (undefined geometry in
+    every model, all models noise, or one cluster) and their coupling columns are empty,
+    never 0. Pairs that cannot be tested (fewer than 2 models used, or one residue in a
+    single state over them) have empty statistics and `significant` missing (`<NA>`), and
+    are left out of the FDR correction. With fewer than 2 informative residues the result
+    is empty, with a note in README.md.
+  - New outputs in `coupling/`: `pairs.csv`, `modules.csv`, `residues.csv` and
+    `matrix.png` (AMI heatmap and per-residue profile). README.md lists the modules, the
+    strongest long-range pairs, the uninformative residues and the permutations used
+    (and says when a short ensemble allowed fewer circular shifts than requested); the
+    terminal summary has one line; `run.json` records the settings and counts under
+    `coupling`.
+  - `run.json` now also records the scikit-learn version (the AMI comes from it), next
+    to SciPy's.
+  - New module `flexgeo2.coupling`, `ClusteringService.couple_residues`,
+    `ResidueCouplingResult` in `AnalysisResult.coupling`, and
+    `AnalysisResult.plot_coupling()`.
+  - New fixtures `tests/data/two_switch_independent.pdb` and `two_switch_coupled.pdb`
+    (switches at residues 8 and 22, 100 models): independent switches are not coupled
+    and form no module; coupled switches (residue 22 copies residue 8 in 90% of models)
+    form one module of residues 8, 9, 22 and 23, with AMI 0.647 across the regions.
 - **Model selection**: `--models 1-20` (`AnalysisConfig.models`) analyses only the given
   PDB `MODEL` numbers of the input, for the whole run. A `--reference-model` may be any
   model of the input. README.md names the models analysed.

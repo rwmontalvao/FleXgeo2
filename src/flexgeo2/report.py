@@ -32,6 +32,7 @@ PACKAGES = (
     "pandas",
     "scipy",
     "hdbscan",
+    "scikit-learn",
     "matplotlib",
 )
 
@@ -122,6 +123,17 @@ _PROFILE = (
     "threshold as a dotted line, and the 1D Wasserstein distance of each feature (scaled "
     "units; white where the residue was not tested)."
 )
+_MATRIX = (
+    "Residue coupling. Left: the adjusted mutual information (AMI) between the cluster "
+    "labels of every pair of residues, with significant pairs (squares) and module edges "
+    "(crosses) marked; grey residues have fewer than 2 clusters and were not assessed. "
+    "Right: per residue, the largest AMI to a significant partner (bars) and the number "
+    "of significant partners (dots)."
+)
+_COUPLING_PAIR = {
+    "residue_i": "First residue of the pair, as chain:residue number (e.g. A:45).",
+    "residue_j": "Second residue of the pair, later in sequence; its labels are the ones permuted.",
+}
 _COMPARISON_FEATURES = {
     f"{name}_{stat}": name for name in FEATURE_NAMES for stat in ("wasserstein", "mean_shift")
 }
@@ -346,6 +358,72 @@ FILE_GUIDE: tuple[OutputFile, ...] = (
         "comparison/profile_*.{ext}", "comparison/profile_<chain>.{ext}", _PROFILE + _PER_CHAIN
     ),
     OutputFile(
+        "coupling/pairs.csv",
+        "coupling/pairs.csv",
+        "Residue coupling, one row per pair of informative residues (two or more clusters; "
+        "see coupling/residues.csv for the others): how strongly their per-residue cluster "
+        "labels depend on each other across models, and whether that is significant. "
+        "Pairs that could not be tested have empty statistics.",
+        {
+            **_COUPLING_PAIR,
+            "separation": "Residue numbers apart, |i - j|; empty for residues in different chains.",
+            "models_used": "Models in which both residues are defined, and are not noise "
+            "with --coupling-noise drop.",
+            "ami": "Adjusted mutual information of the two residues' labels over the models "
+            "used: about 0 when independent (it can be slightly negative), 1 when they match "
+            "one-to-one. Empty when the pair could not be tested (fewer than 2 models used, "
+            "or one residue in a single state over them).",
+            "mi": "Mutual information of the labels (nats), the statistic of the permutation test.",
+            "p_value": "Permutation p-value, (1 + #{MI_perm >= MI_obs}) / (1 + "
+            "permutations); the smallest possible value is 1 / (1 + permutations).",
+            "q_value": "Benjamini-Hochberg adjusted p-value over all tested pairs.",
+            "significant": "Whether the pair is coupled: q_value below fdr_alpha (see "
+            "run.json). Empty for pairs that could not be tested: not assessed, which is not "
+            "the same as uncoupled.",
+            "module_edge": "Whether the pair joins a module: significant, AMI at least "
+            "coupling_min_ami, and at least coupling_min_separation apart or in different "
+            "chains (neighbours are coupled trivially because their curvature and torsion "
+            "windows overlap). Empty when the pair could not be tested.",
+        },
+    ),
+    OutputFile(
+        "coupling/modules.csv",
+        "coupling/modules.csv",
+        "Coupled modules: groups of two or more residues joined by module edges (connected "
+        "components of the coupling graph), numbered in sequence order.",
+        {
+            "module": "Module number.",
+            "size": "Number of residues in the module.",
+            "residues": "The module's residues, as chain:residue number.",
+        },
+    ),
+    OutputFile(
+        "coupling/residues.csv",
+        "coupling/residues.csv",
+        "Residue coupling per residue. Only residues with two or more clusters can be "
+        "coupled; the others are listed with the reason and have empty coupling columns "
+        "(not assessed, which is not the same as uncoupled).",
+        {
+            **_RESIDUE,
+            "residue": "Chain and residue number, as in coupling/pairs.csv (e.g. A:45).",
+            "n_clusters": "Number of clusters of the residue (noise excluded), as in "
+            "clusters/residues.csv.",
+            "informative": "Whether the residue has two or more clusters and was coupled "
+            "to the others.",
+            "uninformative_reason": "Why the residue was left out (empty when informative): "
+            "undefined geometry in every model, no cluster (all models noise), or one "
+            "cluster.",
+            "pairs_tested": "Pairs with this residue that were tested.",
+            "significant_partners": "Residues significantly coupled to this one, at any "
+            "separation (empty when no pair was tested).",
+            "max_ami": "Largest AMI over all tested partners, significant or not (the "
+            "figure's profile shows only significant partners); empty when no pair was "
+            "tested.",
+            "module": "Module the residue belongs to (empty when it is in none).",
+        },
+    ),
+    OutputFile("coupling/matrix.{ext}", "coupling/matrix.{ext}", _MATRIX),
+    OutputFile(
         "residue_plots/*.{ext}",
         "residue_plots/<chain>_<residue number>_<name>.{ext}",
         "Curvature vs torsion of each residue chosen with --plot-residues, one point per "
@@ -466,6 +544,7 @@ def build_manifest(result: AnalysisResult, output_dir: Path, created: datetime) 
         # The HDBSCAN settings actually used, with defaults filled in.
         "hdbscan": _hdbscan_settings(result),
         "comparison": _comparison_manifest(result),
+        "coupling": _coupling_manifest(result),
         "environment": {
             "python": sys.version.split()[0],
             "platform": platform.platform(),
@@ -492,8 +571,38 @@ def _comparison_manifest(result: AnalysisResult) -> dict | None:
         "residues_tested": comparison.n_tested,
         "residues_not_tested": len(comparison.untested_df),
         "residues_changed": int(residues["significant"].sum(skipna=True)),
+        "seed": comparison.seed,
+        "fdr_alpha": comparison.fdr_alpha,
         # Fitted on both ensembles pooled (transformed units).
         "scaler": comparison.scaler.to_dict(),
+    }
+
+
+def _coupling_manifest(result: AnalysisResult) -> dict | None:
+    coupling = result.coupling
+    if coupling is None:
+        return None
+    config = coupling.config
+    return {
+        "noise": config.coupling_noise,
+        "permutation": config.coupling_permutation,
+        "n_permutations_requested": config.coupling_n_permutations,
+        "n_permutations_used": coupling.n_permutations_used,
+        "min_ami": config.coupling_min_ami,
+        "min_separation": config.coupling_min_separation,
+        "seed": coupling.seed,
+        "fdr_alpha": coupling.fdr_alpha,
+        "models": coupling.n_models,
+        "residues_informative": len(coupling.informative),
+        "residues_uninformative": [
+            {"residue": row.residue, "reason": row.uninformative_reason}
+            for row in coupling.uninformative_df.itertuples()
+        ],
+        "pairs": len(coupling.pairs_df),
+        "pairs_tested": coupling.n_tested,
+        "pairs_significant": len(coupling.significant_df),
+        "module_edges": int(coupling.pairs_df["module_edge"].sum(skipna=True)),
+        "modules": len(coupling.modules_df),
     }
 
 
@@ -580,6 +689,8 @@ def _analyses(result: AnalysisResult) -> list[str]:
     )
     if result.residue_clustering is not None:
         lines.append(f"- Per-residue clustering{hdbscan}.")
+    if result.coupling is not None:
+        lines.append(f"- {_coupling_settings(result)}")
     if result.residue_range_clustering is not None:
         ranges = ", ".join(result.residue_range_clustering.summary_df["range_label"].unique())
         lines.append(f"- Residue-range clustering of {ranges}{hdbscan}.")
@@ -603,8 +714,31 @@ def _comparison_settings(result: AnalysisResult) -> str:
         f"vs B = {comparison.label_b} ({len(comparison.models_b)} models). Energy distance "
         f"per residue over {', '.join(features.names)} ({scaling}); block permutation test "
         f"with {settings.n_permutations} permutations, block size {settings.block_size}, "
-        f"seed {settings.seed}; Benjamini-Hochberg FDR over the tested residues, changed "
-        f"when q < {settings.fdr_alpha:g}."
+        f"seed {comparison.seed}; Benjamini-Hochberg FDR over the tested residues, changed "
+        f"when q < {comparison.fdr_alpha:g}."
+    )
+
+
+def _coupling_settings(result: AnalysisResult) -> str:
+    """README sentence describing the residue coupling and its settings."""
+    coupling = result.coupling
+    config = coupling.config
+    noise = {
+        "drop": "noise left out per pair",
+        "label": "noise treated as a state",
+    }[config.coupling_noise]
+    permutation = {
+        "shuffle": "shuffled labels",
+        "circular": "circular shifts of the label series",
+    }[config.coupling_permutation]
+    return (
+        "Residue coupling: adjusted mutual information between the per-residue cluster "
+        f"labels of every pair of residues with two or more clusters ({noise}); permutation "
+        f"test with {config.coupling_n_permutations} {permutation}, seed {coupling.seed}; "
+        "Benjamini-Hochberg FDR over the tested pairs, coupled when q < "
+        f"{coupling.fdr_alpha:g}. Module edges: coupled pairs with AMI >= "
+        f"{config.coupling_min_ami:g}, at least {config.coupling_min_separation} residues "
+        "apart or in different chains."
     )
 
 
@@ -705,6 +839,9 @@ def _key_results(result: AnalysisResult, top: int = 5) -> list[str]:
     if result.comparison is not None:
         lines += ["", "### Ensemble comparison (A vs B)", "", *_comparison_results(result)]
 
+    if result.coupling is not None:
+        lines += ["", "### Residue coupling", "", *_coupling_results(result)]
+
     if result.residue_range_clustering is not None:
         ranges = result.residue_range_clustering.summary_df
         lines += ["", "### Residue-range clustering", ""]
@@ -732,7 +869,7 @@ def _comparison_results(result: AnalysisResult, top: int = 10) -> list[str]:
     lines = [
         f"- A: {comparison.label_a}; B: {comparison.label_b}.",
         f"- {len(changed)} of {comparison.n_tested} tested residues changed "
-        f"(q < {settings.fdr_alpha:g}).",
+        f"(q < {comparison.fdr_alpha:g}).",
     ]
     if not changed.empty:
         lines += ["", f"Changed residues, largest energy distance first (top {top}):", ""]
@@ -756,9 +893,104 @@ def _comparison_results(result: AnalysisResult, top: int = 10) -> list[str]:
     smallest = 1 / (1 + settings.n_permutations)
     lines.append(
         f"- Permutations: {settings.n_permutations} (smallest possible p-value "
-        f"{smallest:.2g}), block size {settings.block_size}, seed {settings.seed}."
+        f"{smallest:.2g}), block size {settings.block_size}, seed {comparison.seed}."
     )
     lines.append(f"- Profile: `comparison/{_figure_name(result, 'profile')}`.")
+    return lines
+
+
+def _coupling_results(result: AnalysisResult, top: int = 10) -> list[str]:
+    import pandas as pd
+
+    coupling = result.coupling
+    config = coupling.config
+    informative = coupling.informative
+    n_residues = len(coupling.residues_df)
+    lines = [f"- {len(informative)} of {n_residues} residues have two or more clusters."]
+    if len(informative) < 2:
+        lines.append(
+            "- Coupling needs at least two residues with two or more clusters, so no pair "
+            "was tested. Per-residue clustering found too few residues with more than one "
+            "state; see `clusters/residues.csv`."
+        )
+    else:
+        untested = len(coupling.pairs_df) - coupling.n_tested
+        not_tested = (
+            f"; {untested} could not be tested (fewer than 2 models used, or one residue in "
+            "a single state over them)"
+            if untested
+            else ""
+        )
+        lines.append(
+            f"- {len(coupling.significant_df)} of {coupling.n_tested} tested pairs are "
+            f"coupled (q < {coupling.fdr_alpha:g}){not_tested}."
+        )
+        modules = coupling.modules_df
+        if modules.empty:
+            lines.append(
+                f"- No coupled modules: no coupled pair has AMI >= {config.coupling_min_ami:g} "
+                f"and is at least {config.coupling_min_separation} residues apart or in "
+                "different chains."
+            )
+            lines.append("")
+        else:
+            lines += ["", "Coupled modules:", ""]
+            lines += _table(
+                ["Module", "Size", "Residues"],
+                [[row.module, row.size, row.residues] for row in modules.itertuples()],
+            )
+            lines.append("")
+        long_range = coupling.long_range_df
+        if not long_range.empty:
+            lines += [
+                f"Strongest coupled pairs at least {config.coupling_min_separation} residues "
+                f"apart or in different chains (top {top}):",
+                "",
+            ]
+            lines += _table(
+                ["Residue i", "Residue j", "Separation", "AMI", "q-value"],
+                [
+                    [
+                        row.residue_i,
+                        row.residue_j,
+                        "different chains" if pd.isna(row.separation) else int(row.separation),
+                        f"{row.ami:.3f}",
+                        f"{row.q_value:.3g}",
+                    ]
+                    for row in long_range.head(top).itertuples()
+                ],
+            )
+            if len(long_range) > top:
+                lines.append(f"\n...and {len(long_range) - top} more in `coupling/pairs.csv`.")
+            lines.append("")
+    uninformative = coupling.uninformative_df
+    if not uninformative.empty:
+        by_reason = uninformative.groupby("uninformative_reason", sort=False)["residue"]
+        parts = []
+        for reason, keys in by_reason:
+            keys = keys.tolist()
+            more = f", and {len(keys) - 10} more" if len(keys) > 10 else ""
+            shown = ", ".join(keys[:10]) + more
+            parts.append(f"{reason}: {shown}")
+        lines.append(
+            f"- Not coupled ({len(uninformative)} residues with fewer than 2 clusters, not "
+            f"assessed): {'; '.join(parts)}."
+        )
+    if coupling.n_permutations_used:
+        smallest = 1 / (1 + coupling.n_permutations_used)
+        if coupling.fewer_permutations:
+            used = (
+                f"{coupling.n_permutations_used} circular shifts, fewer than the "
+                f"{config.coupling_n_permutations} requested: {coupling.n_models} models allow "
+                f"only {coupling.n_models - 1} distinct shifts"
+            )
+        else:
+            used = f"{coupling.n_permutations_used}"
+        lines.append(
+            f"- Permutations: {used} (smallest possible p-value {smallest:.2g}), seed "
+            f"{coupling.seed}."
+        )
+    lines.append(f"- Matrix: `coupling/matrix.{_plot_format(result)}`.")
     return lines
 
 
@@ -860,7 +1092,19 @@ def render_terminal_summary(result: AnalysisResult, top: int = 3) -> str:
         shown = f": {residues(changed.head(top), 'energy_distance')}" if not changed.empty else ""
         lines.append(
             f"Ensemble comparison (A vs B): {len(changed)} of {comparison.n_tested} tested "
-            f"residues changed (q < {comparison.config.fdr_alpha:g}){shown}"
+            f"residues changed (q < {comparison.fdr_alpha:g}){shown}"
+        )
+    if result.coupling is not None:
+        coupling = result.coupling
+        modules = coupling.modules_df
+        more = "; ..." if len(modules) > top else ""
+        shown = ": " + "; ".join(modules["residues"].head(top)) + more if not modules.empty else ""
+
+        lines.append(
+            f"Residue coupling: {len(coupling.informative)} informative residues, "
+            f"{len(coupling.significant_df)} of {coupling.n_tested} tested pairs coupled "
+            f"(q < {coupling.fdr_alpha:g}), {len(modules)} module"
+            f"{'' if len(modules) == 1 else 's'}{shown}"
         )
     if result.residue_range_clustering is not None:
         for _, row in result.residue_range_clustering.summary_df.iterrows():

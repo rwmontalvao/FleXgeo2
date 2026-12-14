@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flexgeo2.config import AnalysisConfig, ComparisonConfig, PathLike
+from flexgeo2.config import AnalysisConfig, ClusteringConfig, ComparisonConfig, PathLike
 from flexgeo2.features import FittedScaler
 
 if TYPE_CHECKING:
@@ -82,6 +82,7 @@ class ComparisonResult:
     - ``models_a``, ``models_b``: their MODEL numbers.
     - ``config``: the comparison options; ``scaler``: the feature scaler fitted on both
       ensembles pooled.
+    - ``seed``, ``fdr_alpha``: the run's seed and FDR level (``AnalysisConfig``).
     """
 
     residues_df: pd.DataFrame
@@ -92,6 +93,8 @@ class ComparisonResult:
     models_b: list[int]
     config: ComparisonConfig
     scaler: FittedScaler
+    seed: int = 0
+    fdr_alpha: float = 0.05
 
     @property
     def significant_df(self) -> pd.DataFrame:
@@ -106,6 +109,74 @@ class ComparisonResult:
     @property
     def title(self) -> str:
         return f"Ensemble comparison: {self.label_a} (A) vs {self.label_b} (B)"
+
+
+@dataclass(slots=True)
+class ResidueCouplingResult:
+    """Which residues change cluster together (see ``flexgeo2.coupling``).
+
+    - ``residues_df``: one row per residue (``coupling/residues.csv``): ``informative``
+      (two or more clusters), ``uninformative_reason`` otherwise, pairs tested,
+      significant partners, the largest AMI and the module. Uninformative residues have
+      these empty (``<NA>``): not assessed, which is not the same as uncoupled.
+    - ``pairs_df``: one row per pair of informative residues (``coupling/pairs.csv``):
+      separation, models used, AMI, MI, p- and q-value, ``significant`` and
+      ``module_edge`` (nullable booleans, ``<NA>`` for pairs that could not be tested).
+    - ``modules_df``: the coupled modules (``coupling/modules.csv``).
+    - ``config``: the clustering options with the coupling settings; ``seed`` and
+      ``fdr_alpha``: the run's (``AnalysisConfig``); ``n_models``: models clustered;
+      ``n_permutations_used``: permutations drawn (fewer than requested for circular
+      shifts of a short ensemble; 0 when nothing was tested).
+    """
+
+    residues_df: pd.DataFrame
+    pairs_df: pd.DataFrame
+    modules_df: pd.DataFrame
+    config: ClusteringConfig
+    n_models: int
+    n_permutations_used: int
+    seed: int = 0
+    fdr_alpha: float = 0.05
+
+    @property
+    def informative(self) -> list[str]:
+        """Keys (``"A:45"``) of the residues with two or more clusters."""
+        return self.residues_df.loc[self.residues_df["informative"], "residue"].tolist()
+
+    @property
+    def uninformative_df(self) -> pd.DataFrame:
+        """The residues left out of the coupling, with the reason."""
+        columns = ["chain", "order", "name", "residue_label", "residue", "uninformative_reason"]
+        rows = self.residues_df[~self.residues_df["informative"]]
+        return rows[columns].reset_index(drop=True)
+
+    @property
+    def n_tested(self) -> int:
+        return int(self.pairs_df["p_value"].notna().sum())
+
+    @property
+    def significant_df(self) -> pd.DataFrame:
+        """Significant pairs, largest AMI first."""
+        rows = self.pairs_df[self.pairs_df["significant"].fillna(False).astype(bool)]
+        return rows.sort_values("ami", ascending=False, kind="stable")
+
+    @property
+    def long_range_df(self) -> pd.DataFrame:
+        """Significant pairs at least ``coupling_min_separation`` apart in sequence, or in
+        different chains, largest AMI first."""
+        rows = self.significant_df
+        separation = rows["separation"]
+        far = separation.isna() | (separation.fillna(0) >= self.config.coupling_min_separation)
+        return rows[far.to_numpy(dtype=bool)]
+
+    @property
+    def fewer_permutations(self) -> bool:
+        """Whether fewer circular shifts were available than permutations requested."""
+        return 0 < self.n_permutations_used < self.config.coupling_n_permutations
+
+    @property
+    def title(self) -> str:
+        return "Residue coupling (AMI of per-residue cluster labels)"
 
 
 @dataclass(slots=True)
@@ -128,6 +199,10 @@ class OutputArtifacts:
     range_cluster_plots_dir: Path | None = None
     comparison_residues_csv: Path | None = None
     comparison_profile_plot: Path | None = None
+    coupling_pairs_csv: Path | None = None
+    coupling_modules_csv: Path | None = None
+    coupling_residues_csv: Path | None = None
+    coupling_matrix_plot: Path | None = None
     readme: Path | None = None
     run_manifest: Path | None = None
     # Above MAX_CHAINS_PER_FIGURE chains, the overview, heatmap and cluster map are
@@ -150,7 +225,8 @@ class AnalysisResult:
     - ``overall_model_summary_df``: one row per model, all chains together
       (``geometry/models.csv``).
     - ``distance_result``, ``residue_clustering``, ``residue_range_clustering``,
-      ``comparison``: results of the optional analyses, ``None`` when they did not run.
+      ``comparison``, ``coupling``: results of the optional analyses, ``None`` when they
+      did not run.
     - ``config``: the configuration of the run; ``outputs``: the files written, if any.
     - ``scaler``: the feature scaler fitted on the ensemble (center and scale per feature,
       in transformed units); identity with the default settings.
@@ -168,6 +244,7 @@ class AnalysisResult:
     outputs: OutputArtifacts | None = None
     scaler: FittedScaler | None = None
     comparison: ComparisonResult | None = None
+    coupling: ResidueCouplingResult | None = None
 
     def save(self, output_dir: PathLike, overwrite: bool = False) -> OutputArtifacts:
         """Write the output folder for this result: tables, figures, README.md, run.json.
@@ -240,9 +317,18 @@ class AnalysisResult:
         return ComparisonProfilePlotter().render(
             self._in_chains(comparison.residues_df, chains),
             features=tuple(self._run_config().features.names),
-            fdr_alpha=comparison.config.fdr_alpha,
+            fdr_alpha=comparison.fdr_alpha,
             title=comparison.title,
         )
+
+    def plot_coupling(self) -> Figure:
+        """AMI between every pair of residues, with significant pairs marked, and each
+        residue's strongest significant partner (``coupling/matrix.png``). Needs a run with
+        residue coupling."""
+        from flexgeo2.plotting import CouplingMatrixPlotter
+
+        coupling = self._needs(self.coupling, "residue coupling (couple_residues=True)")
+        return CouplingMatrixPlotter().render(coupling)
 
     def plot_residue(self, residue: str | int) -> Figure:
         """Curvature vs torsion of one residue, one point per model (as ``residue_plots/``).

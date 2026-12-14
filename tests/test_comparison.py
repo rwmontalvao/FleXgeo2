@@ -239,9 +239,9 @@ def test_q_values_are_benjamini_hochberg_over_tested_residues(synthetic) -> None
 def test_same_seed_same_results_other_seed_other_p_values(synthetic) -> None:
     a, b = synthetic
     service = ComparisonService()
-    first, _, _ = service.compare(a, b, ZSCORE, ComparisonConfig(seed=7))
-    again, _, _ = service.compare(a, b, ZSCORE, ComparisonConfig(seed=7))
-    other, _, _ = service.compare(a, b, ZSCORE, ComparisonConfig(seed=8))
+    first, _, _ = service.compare(a, b, ZSCORE, ComparisonConfig(), seed=7)
+    again, _, _ = service.compare(a, b, ZSCORE, ComparisonConfig(), seed=7)
+    other, _, _ = service.compare(a, b, ZSCORE, ComparisonConfig(), seed=8)
 
     assert_frame_equal(first, again)
     # Only the p-values (and q-values) depend on the permutations.
@@ -249,7 +249,7 @@ def test_same_seed_same_results_other_seed_other_p_values(synthetic) -> None:
         first.drop(columns=["p_value", "q_value"]), other.drop(columns=["p_value", "q_value"])
     )
     p_values = {
-        service.compare(a, b, ZSCORE, ComparisonConfig(seed=seed))[0].loc[1, "p_value"]
+        service.compare(a, b, ZSCORE, ComparisonConfig(), seed=seed)[0].loc[1, "p_value"]
         for seed in range(7, 12)
     }
     assert len(p_values) > 1

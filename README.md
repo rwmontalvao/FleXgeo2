@@ -68,7 +68,8 @@ result.save("results")  # the same folder the CLI writes: tables, figures, READM
 ```
 
 Figures: `plot_overview()`, `plot_distance_heatmap()`, `plot_cluster_map()`,
-`plot_residue("A:45")`, `plot_residue_range("A:10-20")` and `plot_comparison()`. Save one with
+`plot_residue("A:45")`, `plot_residue_range("A:10-20")`, `plot_comparison()` and
+`plot_coupling()`. Save one with
 `flexgeo2.save_figure(fig, "figure.pdf")` to keep its fonts editable, as in the files
 FleXgeo2 writes.
 
@@ -235,6 +236,7 @@ to `overview.png`.
   undefined feature are left out for that residue only.
 - `--n-permutations` (default 999) sets the smallest possible p-value, 1 / (1 + N).
   `--seed` (default 0) makes the permutations, and so the results, reproducible.
+  `--seed` and `--fdr-alpha` are shared with the residue coupling below.
 - **Choose `--block-size` for MD.** The permutation test assumes the models are
   independent. That holds for NMR models and the default `--block-size 1`. Consecutive MD
   frames are correlated, and with block size 1 nearly every residue comes out as changed.
@@ -260,6 +262,36 @@ flexgeo2 path/to/ensemble.pdb \
   --cluster-min-size 8 \
   --cluster-min-samples 4
 ```
+
+To find residues that change state together (residue coupling):
+
+```bash
+flexgeo2 path/to/ensemble.pdb --couple-residues
+```
+
+This turns on `--cluster-residues` and, for every pair of residues with two or more
+clusters, measures how much one residue's cluster tells about the other's across models:
+the mutual information of their labels, tested by permutation, with the adjusted mutual
+information (AMI: 0 for independent residues, 1 for labels that match one-to-one) as the
+effect size and Benjamini-Hochberg FDR over all pairs (`--fdr-alpha`, `--seed`). Like the
+rest of FleXgeo2 it needs no superposition. Groups of residues joined by significant
+pairs with AMI >= `--coupling-min-ami` (0.3) form coupled modules. Results are in
+`coupling/pairs.csv`, `coupling/modules.csv`, `coupling/residues.csv` and
+`coupling/matrix.png`.
+
+- **Neighbours are coupled trivially**, because the curvature and torsion of neighbouring
+  residues come from overlapping windows. All pairs are tested and reported, but a pair
+  joins a module only when its residues are at least `--coupling-min-separation` (4)
+  apart, or in different chains.
+- Residues with fewer than 2 clusters (chain ends, where Melodia leaves the geometry
+  undefined, and single-state residues) cannot be coupled. They are listed with the
+  reason in `coupling/residues.csv` and README.md, with empty coupling columns.
+- `--coupling-noise drop` (default) leaves out, for each pair, the models that are
+  HDBSCAN noise at either residue; `label` treats noise as a state of its own.
+- **Choose `--coupling-permutation circular` for MD.** The default `shuffle` assumes
+  independent models (NMR). For MD frames in time order, `circular` shifts one residue's
+  label series instead, which keeps its autocorrelation. There are at most models - 1
+  distinct shifts; README.md says when fewer were used than `--coupling-n-permutations`.
 
 To cluster conformations using a biologically interesting residue window:
 
@@ -300,9 +332,14 @@ results/
 │   ├── assignments.csv          # per model and range: cluster label, PCA coordinates
 │   ├── ranges.csv               # per range: number of clusters, noise fraction
 │   └── <chain>_<start-end>.png
-└── comparison/                  # with --compare-pdb or --compare-models
-    ├── residues.csv             # per residue: energy distance, p, q, changed or not
-    └── profile.png              # energy distance, -log10 q, Wasserstein per feature
+├── comparison/                  # with --compare-pdb or --compare-models
+│   ├── residues.csv             # per residue: energy distance, p, q, changed or not
+│   └── profile.png              # energy distance, -log10 q, Wasserstein per feature
+└── coupling/                    # with --couple-residues
+    ├── pairs.csv                # per pair of residues: AMI, MI, p, q, coupled or not
+    ├── modules.csv              # groups of coupled residues
+    ├── residues.csv             # per residue: informative or why not, partners, module
+    └── matrix.png               # AMI heatmap and per-residue coupling
 ```
 
 Figures use the extension of `--plot-format` (`png` by default, `pdf` or `svg`).

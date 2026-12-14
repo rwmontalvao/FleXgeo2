@@ -123,6 +123,7 @@ class FlexGeo2App:
             comparison=self._build_comparison(
                 config, pdb_file, info, comparison_info, all_models_df, raw_df, comparison_structure
             ),
+            coupling=self._build_coupling(config, residue_clustering),
         )
 
         writer = self.output_writer_cls(config.output)
@@ -157,7 +158,7 @@ class FlexGeo2App:
             b_df = self.geometry.normalize(b_df)
         b_df = self.geometry.filter_models(b_df, models_b)
         residues_df, untested_df, scaler = self.comparison.compare(
-            a_df, b_df, config.features, comparison
+            a_df, b_df, config.features, comparison, seed=config.seed, fdr_alpha=config.fdr_alpha
         )
         return ComparisonResult(
             residues_df=residues_df,
@@ -168,6 +169,8 @@ class FlexGeo2App:
             models_b=models_b,
             config=comparison,
             scaler=scaler,
+            seed=config.seed,
+            fdr_alpha=config.fdr_alpha,
         )
 
     def _build_distance_result(
@@ -213,7 +216,7 @@ class FlexGeo2App:
         )
 
     def _build_residue_clustering(self, config: AnalysisConfig, raw_df, scaler: FittedScaler):
-        if not config.clustering.cluster_residues:
+        if not config.clustering.clusters_residues:
             return None
         assignments_df, summary_df = self.clustering.cluster_residues(
             raw_df=raw_df,
@@ -223,6 +226,17 @@ class FlexGeo2App:
             scaler=scaler,
         )
         return ResidueClusteringResult(assignments_df=assignments_df, summary_df=summary_df)
+
+    def _build_coupling(self, config: AnalysisConfig, residue_clustering):
+        if not config.clustering.couple_residues:
+            return None
+        return self.clustering.couple_residues(
+            residue_clustering.assignments_df,
+            config=config.clustering,
+            features=config.features,
+            seed=config.seed,
+            fdr_alpha=config.fdr_alpha,
+        )
 
     def _build_residue_range_clustering(self, config: AnalysisConfig, raw_df, scaler: FittedScaler):
         if not config.clustering.cluster_residue_ranges:

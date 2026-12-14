@@ -323,10 +323,6 @@ def test_comparison_pdb_must_exist(pdb_file: Path, tmp_path: Path) -> None:
         ({"n_permutations": 98}, "n_permutations must be an integer of at least 99"),
         ({"n_permutations": 999.0}, "n_permutations must be an integer"),
         ({"block_size": 0}, "block_size must be a positive integer"),
-        ({"fdr_alpha": 0.0}, "fdr_alpha must be a number between 0 and 1"),
-        ({"fdr_alpha": 1.0}, "fdr_alpha must be a number between 0 and 1"),
-        ({"fdr_alpha": "x"}, "fdr_alpha must be a number between 0 and 1"),
-        ({"seed": -1}, "seed must be a non-negative integer"),
         ({"models": ["21-x"]}, "Invalid model selection"),
     ],
 )
@@ -336,6 +332,24 @@ def test_comparison_settings_are_checked(pdb_file: Path, options: dict, message:
     )
     with pytest.raises(ValueError, match=message):
         validate_config(config)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"fdr_alpha": 0.0}, "fdr_alpha must be a number between 0 and 1"),
+        ({"fdr_alpha": 1.0}, "fdr_alpha must be a number between 0 and 1"),
+        ({"fdr_alpha": "x"}, "fdr_alpha must be a number between 0 and 1"),
+        ({"seed": -1}, "seed must be a non-negative integer"),
+        ({"seed": 1.0}, "seed must be a non-negative integer"),
+    ],
+)
+def test_shared_permutation_settings_are_checked(
+    pdb_file: Path, options: dict, message: str
+) -> None:
+    # Checked on every run: the comparison and the coupling share them.
+    with pytest.raises(ValueError, match=message):
+        validate_config(AnalysisConfig(pdb_file=pdb_file, **options))
 
 
 def test_model_selection_syntax_is_checked(pdb_file: Path) -> None:
@@ -424,3 +438,40 @@ def test_comparison_needs_common_residues_and_chains(
     config.chains = ["A"]
     with pytest.raises(ValueError, match="Chain\\(s\\) not found in the comparison PDB: A"):
         validate_against_structure(config, forty_models, comparison_info=other_chain)
+
+
+# --- residue coupling ---
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"coupling_noise": "keep"}, "coupling_noise must be one of drop, label"),
+        ({"coupling_permutation": "block"}, "coupling_permutation must be one of shuffle"),
+        ({"coupling_n_permutations": 98}, "coupling_n_permutations must be an integer of at"),
+        ({"coupling_n_permutations": 999.0}, "coupling_n_permutations must be an integer"),
+        ({"coupling_min_ami": -0.1}, "coupling_min_ami must be a number between 0 and 1"),
+        ({"coupling_min_ami": 1.5}, "coupling_min_ami must be a number between 0 and 1"),
+        ({"coupling_min_ami": "x"}, "coupling_min_ami must be a number between 0 and 1"),
+        ({"coupling_min_separation": 0}, "coupling_min_separation must be a positive integer"),
+        ({"coupling_min_separation": 2.0}, "coupling_min_separation must be a positive"),
+    ],
+)
+def test_coupling_settings_are_checked(pdb_file: Path, options: dict, message: str) -> None:
+    clustering = ClusteringConfig(couple_residues=True, **options)
+    with pytest.raises(ValueError, match=message):
+        validate_config(AnalysisConfig(pdb_file=pdb_file, clustering=clustering))
+
+
+def test_coupling_settings_are_not_checked_without_coupling(pdb_file: Path) -> None:
+    clustering = ClusteringConfig(coupling_noise="keep")
+    validate_config(AnalysisConfig(pdb_file=pdb_file, clustering=clustering))
+
+
+def test_coupling_implies_per_residue_clustering(pdb_file: Path) -> None:
+    assert ClusteringConfig(couple_residues=True).clusters_residues
+    assert not ClusteringConfig().clusters_residues
+    # The clustering settings are checked, as for --cluster-residues.
+    clustering = ClusteringConfig(couple_residues=True, min_cluster_size=1)
+    with pytest.raises(ValueError, match="min_cluster_size must be at least 2"):
+        validate_config(AnalysisConfig(pdb_file=pdb_file, clustering=clustering))

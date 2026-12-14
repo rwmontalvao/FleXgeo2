@@ -766,3 +766,135 @@ class ComparisonProfilePlotter(BasePlotter):
 
         fig.suptitle(title, fontsize=14, fontweight="bold")
         return fig
+
+
+# Significant pairs on the coupling matrix, and the pairs that are module edges.
+COUPLED_MARK_COLOR = "#00bcd4"
+MODULE_EDGE_COLOR = "#000000"
+UNINFORMATIVE_COLOR = "0.93"
+
+
+class CouplingMatrixPlotter:
+    """Residue coupling: the AMI between every pair of residues (grey: fewer than 2
+    clusters, not assessed), significant pairs and module edges marked; and per residue,
+    the strongest AMI to a significant partner and the number of such partners."""
+
+    @styled
+    def plot(self, coupling, output_path: str | Path) -> None:
+        import matplotlib.pyplot as plt
+
+        fig = self.render(coupling)
+        fig.savefig(output_path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+    @staticmethod
+    def matrix(coupling, value: str = "ami"):
+        """Residues x residues values of one pair column; NaN where not tested, 1 (AMI)
+        on the diagonal of informative residues."""
+        import numpy as np
+
+        keys = coupling.residues_df["residue"].tolist()
+        index = {key: k for k, key in enumerate(keys)}
+        values = np.full((len(keys), len(keys)), np.nan)
+        if value == "ami":
+            for key in coupling.informative:
+                values[index[key], index[key]] = 1.0
+        pairs = coupling.pairs_df
+        rows = [index[key] for key in pairs["residue_i"]]
+        cols = [index[key] for key in pairs["residue_j"]]
+        column = pairs[value].astype("Float64").to_numpy(dtype=float, na_value=np.nan)
+        values[rows, cols] = column
+        values[cols, rows] = column
+        return values
+
+    @styled
+    def render(self, coupling):
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        residues = coupling.residues_df
+        keys = residues["residue"].tolist()
+        n = len(keys)
+        fig, (ax, profile_axis) = plt.subplots(
+            1, 2, figsize=(12, 5), gridspec_kw={"width_ratios": [1.15, 1]}, layout="constrained"
+        )
+        cmap = plt.get_cmap("magma_r").with_extremes(bad=UNINFORMATIVE_COLOR)
+        image = ax.imshow(
+            self.matrix(coupling, "ami"), cmap=cmap, vmin=0, vmax=1, interpolation="nearest"
+        )
+        ax.grid(False)
+        size = max(4.0, min(30.0, 2400.0 / max(n, 1) ** 2))
+        for flag, color, marker, label in (
+            ("significant", COUPLED_MARK_COLOR, "s", f"q < {coupling.fdr_alpha:g}"),
+            ("module_edge", MODULE_EDGE_COLOR, "x", "module edge"),
+        ):
+            yy, xx = np.where(self.matrix(coupling, flag) == 1)
+            if len(yy):
+                ax.scatter(xx, yy, s=size, c=color, marker=marker, linewidths=0.8, label=label)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="upper right", fontsize=7, frameon=True, markerscale=1.5)
+        # Lines between chains.
+        chains = residues["chain"].to_numpy()
+        for boundary in np.flatnonzero(chains[1:] != chains[:-1]) + 0.5:
+            ax.axhline(boundary, color="0.5", linewidth=0.6)
+            ax.axvline(boundary, color="0.5", linewidth=0.6)
+        step = max(1, n // 15)
+        ticks = list(range(0, n, step))
+        ax.set_xticks(ticks, [keys[t] for t in ticks], rotation=90, fontsize=7)
+        ax.set_yticks(ticks, [keys[t] for t in ticks], fontsize=7)
+        ax.set_title("AMI between residues", fontsize=11)
+        fig.colorbar(image, ax=ax, fraction=0.046, pad=0.02, label="AMI (grey: < 2 clusters)")
+        if len(coupling.informative) < 2:
+            ax.text(
+                0.5,
+                0.5,
+                f"{len(coupling.informative)} residue(s) with 2 or more clusters:\n"
+                "nothing to couple",
+                transform=ax.transAxes,
+                ha="center",
+                va="center",
+                fontsize=10,
+            )
+
+        # Per residue: strongest significant partner, number of significant partners.
+        significant = coupling.significant_df
+        best = dict.fromkeys(coupling.informative, 0.0)
+        partners = dict.fromkeys(coupling.informative, 0)
+        for key_i, key_j, ami in zip(
+            significant["residue_i"], significant["residue_j"], significant["ami"], strict=True
+        ):
+            for key in (key_i, key_j):
+                best[key] = max(best[key], float(ami))
+                partners[key] += 1
+        x = np.arange(n)
+        informative = residues["informative"].to_numpy(dtype=bool)
+        if (~informative).any():
+            profile_axis.bar(
+                x[~informative], 1.05, width=1.0, color=UNINFORMATIVE_COLOR, label="< 2 clusters"
+            )
+        profile_axis.bar(
+            x[informative],
+            [best[key] for key in np.array(keys)[informative]],
+            width=residue_bar_width(n),
+            color="0.35",
+        )
+        profile_axis.set(
+            ylabel="Max AMI to a significant partner", ylim=(0, 1.05), xlim=(-0.5, n - 0.5)
+        )
+        profile_axis.set_title("Per-residue coupling", fontsize=11)
+        profile_axis.set_xticks(ticks, [keys[t] for t in ticks], rotation=90, fontsize=7)
+        profile_axis.grid(axis="x", visible=False)
+        twin = profile_axis.twinx()
+        twin.plot(
+            x[informative],
+            [partners[key] for key in np.array(keys)[informative]],
+            "o",
+            markersize=3,
+            color=SIGNIFICANT_COLOR,
+        )
+        twin.set_ylabel("Significant partners", color=SIGNIFICANT_COLOR)
+        twin.set_ylim(bottom=0)
+        twin.grid(False)
+        twin.yaxis.get_major_locator().set_params(integer=True)
+        fig.suptitle(coupling.title, fontsize=13, fontweight="bold")
+        return fig

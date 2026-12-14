@@ -9,11 +9,14 @@ from pathlib import Path
 from flexgeo2.clustering import ClusteringService
 from flexgeo2.comparison import MIN_BLOCKS, n_blocks
 from flexgeo2.config import (
+    COUPLING_NOISE,
+    COUPLING_PERMUTATIONS,
     FEATURE_NAMES,
     PLOT_FORMATS,
     SCALINGS,
     TORSION_TRANSFORMS,
     AnalysisConfig,
+    ClusteringConfig,
     ComparisonConfig,
     FeatureConfig,
 )
@@ -121,13 +124,15 @@ def validate_config(config: AnalysisConfig) -> None:
                 raise FileNotFoundError(f"Reference PDB file not found: {reference_pdb}")
 
     clustering = config.clustering
-    if clustering.cluster_residues or clustering.cluster_residue_ranges:
+    if clustering.clusters_residues or clustering.cluster_residue_ranges:
         if clustering.min_cluster_size is not None and clustering.min_cluster_size < 2:
             raise ValueError("min_cluster_size must be at least 2.")
         if clustering.min_samples is not None and clustering.min_samples < 1:
             raise ValueError("min_samples must be a positive integer.")
     for range_text in clustering.cluster_residue_ranges:
         ClusteringService.parse_residue_range(range_text)
+    if clustering.couple_residues:
+        validate_coupling(clustering)
 
     parse_residue_selections(config.output.plot_residues)
     if config.output.plot_format not in PLOT_FORMATS:
@@ -145,6 +150,7 @@ def validate_config(config: AnalysisConfig) -> None:
         parse_model_selections(config.models)
     if config.comparison is not None:
         validate_comparison(config.comparison)
+    validate_permutation_settings(config)
 
     check_output_dir(config.output)
 
@@ -170,13 +176,45 @@ def validate_comparison(comparison: ComparisonConfig) -> None:
         raise ValueError(f"n_permutations must be an integer of at least {MIN_PERMUTATIONS}.")
     if not _is_int(comparison.block_size) or comparison.block_size < 1:
         raise ValueError("block_size must be a positive integer.")
+
+
+def validate_coupling(clustering: ClusteringConfig) -> None:
+    """Check the residue-coupling options."""
+    if clustering.coupling_noise not in COUPLING_NOISE:
+        raise ValueError(
+            f"coupling_noise must be one of {', '.join(COUPLING_NOISE)}, "
+            f"not '{clustering.coupling_noise}'."
+        )
+    if clustering.coupling_permutation not in COUPLING_PERMUTATIONS:
+        raise ValueError(
+            f"coupling_permutation must be one of {', '.join(COUPLING_PERMUTATIONS)}, "
+            f"not '{clustering.coupling_permutation}'."
+        )
+    n_permutations = clustering.coupling_n_permutations
+    if not _is_int(n_permutations) or n_permutations < MIN_PERMUTATIONS:
+        raise ValueError(
+            f"coupling_n_permutations must be an integer of at least {MIN_PERMUTATIONS}."
+        )
     try:
-        alpha = float(comparison.fdr_alpha)
+        min_ami = float(clustering.coupling_min_ami)
+    except (TypeError, ValueError):
+        min_ami = math.nan
+    if not (0.0 <= min_ami <= 1.0):
+        raise ValueError("coupling_min_ami must be a number between 0 and 1.")
+    separation = clustering.coupling_min_separation
+    if not _is_int(separation) or separation < 1:
+        raise ValueError("coupling_min_separation must be a positive integer.")
+
+
+def validate_permutation_settings(config: AnalysisConfig) -> None:
+    """Check the seed and FDR level shared by the comparison and the coupling."""
+    try:
+        alpha = float(config.fdr_alpha)
     except (TypeError, ValueError):
         alpha = math.nan
     if not (0.0 < alpha < 1.0):
         raise ValueError("fdr_alpha must be a number between 0 and 1 (exclusive).")
-    if not _is_int(comparison.seed) or comparison.seed < 0:
+    if not _is_int(config.seed) or config.seed < 0:
         raise ValueError("seed must be a non-negative integer.")
 
 

@@ -187,3 +187,21 @@ def test_residues_with_undefined_writhing_are_all_noise(writhing_result) -> None
     # Away from the ends, the switch at residue 8 is still found.
     assert clusters.loc[8, "n_clusters"] == 2
     assert ranges["residues_used"] == 5
+
+
+def test_default_run_has_no_coupling(default_result, tmp_path: Path) -> None:
+    assert default_result.coupling is None
+    default_result.save(tmp_path / "out")
+    assert not (tmp_path / "out" / "coupling").exists()
+
+
+def test_coupling_leaves_the_clustering_as_it_was(default_result) -> None:
+    config = _config()
+    config.clustering.couple_residues = True
+    result = FlexGeo2App().run(config)
+    assert result.coupling is not None
+    assert_frame_equal(
+        _as_written(result.residue_clustering.assignments_df),
+        _golden("cluster_assignments"),
+        check_exact=True,
+    )

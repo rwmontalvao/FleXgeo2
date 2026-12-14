@@ -10,6 +10,7 @@ from flexgeo2.models import AnalysisResult, OutputArtifacts
 from flexgeo2.plotting import (
     ClusterMapPlotter,
     ComparisonProfilePlotter,
+    CouplingMatrixPlotter,
     DistanceHeatmapPlotter,
     OverviewPlotter,
     ResiduePlotter,
@@ -28,6 +29,7 @@ OUTPUT_SUBDIRS = (
     "range_clusters",
     "residue_plots",
     "comparison",
+    "coupling",
 )
 
 
@@ -91,6 +93,7 @@ class OutputWriter:
         cluster_map_plotter: ClusterMapPlotter | None = None,
         residue_plotter: ResiduePlotter | None = None,
         comparison_plotter: ComparisonProfilePlotter | None = None,
+        coupling_plotter: CouplingMatrixPlotter | None = None,
     ) -> None:
         self.config = config
         self.overview_plotter = overview_plotter or OverviewPlotter()
@@ -101,6 +104,7 @@ class OutputWriter:
         self.cluster_map_plotter = cluster_map_plotter or ClusterMapPlotter()
         self.residue_plotter = residue_plotter or ResiduePlotter()
         self.comparison_plotter = comparison_plotter or ComparisonProfilePlotter()
+        self.coupling_plotter = coupling_plotter or CouplingMatrixPlotter()
 
     @staticmethod
     def write_distance_matrix_csv(distance_long_df, output_path: str | Path) -> None:
@@ -122,12 +126,14 @@ class OutputWriter:
             output_dir / "range_clusters" if result.residue_range_clustering is not None else None
         )
         comparison_dir = output_dir / "comparison" if result.comparison is not None else None
+        coupling_dir = output_dir / "coupling" if result.coupling is not None else None
         for directory in (
             geometry_dir,
             reference_dir,
             clusters_dir,
             range_clusters_dir,
             comparison_dir,
+            coupling_dir,
         ):
             if directory is not None:
                 directory.mkdir(parents=True, exist_ok=True)
@@ -173,6 +179,11 @@ class OutputWriter:
             comparison_profile_plot=(
                 comparison_dir / f"profile.{ext}" if comparison_dir and not per_chain else None
             ),
+            coupling_pairs_csv=coupling_dir / "pairs.csv" if coupling_dir else None,
+            coupling_modules_csv=coupling_dir / "modules.csv" if coupling_dir else None,
+            coupling_residues_csv=coupling_dir / "residues.csv" if coupling_dir else None,
+            # One figure for all chains: pairs can span chains.
+            coupling_matrix_plot=coupling_dir / f"matrix.{ext}" if coupling_dir else None,
         )
 
         result.raw_df.to_csv(artifacts.raw_csv, index=False)
@@ -273,11 +284,18 @@ class OutputWriter:
                     _in_chains(residues_df, figure_chains),
                     path,
                     features=features,
-                    fdr_alpha=comparison.config.fdr_alpha,
+                    fdr_alpha=comparison.fdr_alpha,
                     title=comparison.title,
                 )
                 if per_chain:
                     artifacts.per_chain_plots.append(path)
+
+        if result.coupling is not None:
+            coupling = result.coupling
+            coupling.pairs_df.to_csv(artifacts.coupling_pairs_csv, index=False)
+            coupling.modules_df.to_csv(artifacts.coupling_modules_csv, index=False)
+            coupling.residues_df.to_csv(artifacts.coupling_residues_csv, index=False)
+            self.coupling_plotter.plot(coupling, artifacts.coupling_matrix_plot)
 
         if artifacts.residue_plots_dir is not None:
             artifacts.residue_plots_dir.mkdir(parents=True, exist_ok=True)

@@ -136,8 +136,13 @@ class ComparisonService:
         b_df: pd.DataFrame,
         features: FeatureConfig,
         config: ComparisonConfig,
+        seed: int = 0,
+        fdr_alpha: float = 0.05,
     ) -> tuple[pd.DataFrame, pd.DataFrame, FittedScaler]:
         """Test every residue of ``a_df`` and ``b_df`` (normalised Melodia descriptors).
+
+        ``seed`` seeds the permutations; a residue is significant when its q-value is
+        below ``fdr_alpha`` (``AnalysisConfig.seed`` and ``fdr_alpha`` in a run).
 
         Returns ``(residues_df, untested_df, scaler)``: one row per residue of either
         ensemble (``tested`` False, with empty statistics and ``significant`` missing
@@ -156,7 +161,7 @@ class ComparisonService:
         if not set(groups_a) & set(groups_b):
             raise ValueError("The two ensembles have no residues in common.")
 
-        rng = np.random.default_rng(config.seed)
+        rng = np.random.default_rng(seed)
         # One permutation set per (n_a, n_b), shared by all residues with those sizes.
         permutation_sets: dict[tuple[int, int], np.ndarray] = {}
         rows = []
@@ -236,7 +241,7 @@ class ComparisonService:
                 residues_df.loc[tested, "p_value"].to_numpy(), method="bh"
             )
             residues_df.loc[tested, "q_value"] = q_values
-            residues_df.loc[tested, "significant"] = q_values < config.fdr_alpha
+            residues_df.loc[tested, "significant"] = q_values < fdr_alpha
         residues_df = residues_df.astype(
             {"n_a": int, "n_b": int, "tested": bool, "significant": "boolean"}
         )
