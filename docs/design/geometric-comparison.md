@@ -9,9 +9,9 @@ document disagree with that text, stop and ask rather than choose.
 
 Prototypes, which are the reference implementations:
 
-- `notebooks/07_prototype_features_and_ensemble_comparison.ipynb`: features, scaling,
+- `notebooks/07_features_and_ensemble_comparison.ipynb`: features, scaling,
   generalised dmax, ensemble-vs-ensemble comparison.
-- `notebooks/08_prototype_residue_coupling.ipynb`: residue coupling from per-residue
+- `notebooks/08_residue_coupling.ipynb`: residue coupling from per-residue
   clustering.
 
 Implement in three phases, **one branch and one PR per phase**, in this order. Each
