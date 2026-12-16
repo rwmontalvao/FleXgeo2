@@ -14,6 +14,7 @@ from flexgeo2.models import (
     DistanceResult,
     OutputArtifacts,
     ResidueClusteringResult,
+    ResidueCouplingResult,
     ResidueRangeClusteringResult,
 )
 from flexgeo2.pipeline import FlexGeo2App
@@ -32,6 +33,7 @@ __all__ = [
     "OutputConfig",
     "ReferenceConfig",
     "ResidueClusteringResult",
+    "ResidueCouplingResult",
     "ResidueRangeClusteringResult",
     "save_figure",
 ]

@@ -3,8 +3,15 @@
 The golden files in ``tests/data/golden`` were written by commit 17f8668, the last
 commit before configurable features, with melodia-py 0.1.9 and hdbscan 0.8.42, from
 ``two_state_switch.pdb`` with reference model 1, per-residue clustering, and range
-clustering of 6-10 (``min_cluster_size`` 10). Floats were written with ``%.17g``, so the
-comparison is exact. If Melodia's output changes, regenerate them from that commit.
+clustering of 6-10 (``min_cluster_size`` 10). Floats were written with ``%.17g``.
+
+Comparison: everything that is not a float (cluster labels, counts, names) and the position
+of every missing value must match exactly. Floats must agree to a relative tolerance of
+1e-9. Different builds of NumPy/SciPy (pip wheels against conda, another CPU or BLAS)
+change Melodia's descriptors around the 15th significant digit, so bit-for-bit equality
+fails on some machines although nothing changed; a real change in behaviour is many
+orders of magnitude larger. If Melodia's output changes, regenerate the files from that
+commit.
 """
 
 from __future__ import annotations
@@ -27,6 +34,24 @@ pytest.importorskip("melodia_py")
 DATA_DIR = Path(__file__).parent / "data"
 TWO_STATE = DATA_DIR / "two_state_switch.pdb"
 GOLDEN = DATA_DIR / "golden"
+
+# Relative and absolute tolerance for floats in the golden-file comparison (see above).
+GOLDEN_RTOL = 1e-9
+GOLDEN_ATOL = 1e-12
+
+
+def _assert_matches_golden(actual: pd.DataFrame, golden: pd.DataFrame) -> None:
+    """Exact for non-float columns and missing values; floats within GOLDEN_RTOL."""
+    assert list(actual.columns) == list(golden.columns)
+    assert len(actual) == len(golden)
+    floats = [c for c in golden.columns if pd.api.types.is_float_dtype(golden[c])]
+    others = [c for c in golden.columns if c not in floats]
+    assert_frame_equal(actual[others], golden[others], check_exact=True)
+    for column in floats:
+        assert (actual[column].isna() == golden[column].isna()).all(), column
+    assert_frame_equal(
+        actual[floats], golden[floats], check_exact=False, rtol=GOLDEN_RTOL, atol=GOLDEN_ATOL
+    )
 
 
 def _config(features: FeatureConfig | None = None, **kwargs) -> AnalysisConfig:
@@ -68,7 +93,7 @@ def default_result():
 def test_defaults_reproduce_the_release_before_configurable_features(
     default_result, name: str, table
 ) -> None:
-    assert_frame_equal(_as_written(table(default_result)), _golden(name), check_exact=True)
+    _assert_matches_golden(_as_written(table(default_result)), _golden(name))
 
 
 @pytest.fixture(scope="module")
@@ -92,7 +117,7 @@ def result_with_comparison(tmp_path_factory: pytest.TempPathFactory):
 def test_a_comparison_changes_no_other_result(result_with_comparison, name: str, table) -> None:
     # The comparison fits its own scaler on both ensembles; everything else is unchanged.
     assert result_with_comparison.comparison is not None
-    assert_frame_equal(_as_written(table(result_with_comparison)), _golden(name), check_exact=True)
+    _assert_matches_golden(_as_written(table(result_with_comparison)), _golden(name))
 
 
 def test_all_models_selected_explicitly_changes_nothing(default_result) -> None:
@@ -200,8 +225,34 @@ def test_coupling_leaves_the_clustering_as_it_was(default_result) -> None:
     config.clustering.couple_residues = True
     result = FlexGeo2App().run(config)
     assert result.coupling is not None
-    assert_frame_equal(
-        _as_written(result.residue_clustering.assignments_df),
-        _golden("cluster_assignments"),
-        check_exact=True,
+    _assert_matches_golden(
+        _as_written(result.residue_clustering.assignments_df), _golden("cluster_assignments")
     )
+
+
+def test_golden_comparison_still_catches_real_changes() -> None:
+    golden = _golden("cluster_assignments")
+    _assert_matches_golden(golden.copy(), golden)
+
+    # Rounding noise at the 15th significant digit passes...
+    noisy = golden.copy()
+    noisy["curvature"] = noisy["curvature"] * (1 + 1e-14)
+    _assert_matches_golden(noisy, golden)
+
+    # ...but a change in the 7th digit, one changed cluster label, or a value that
+    # becomes missing does not.
+    shifted = golden.copy()
+    shifted["curvature"] = shifted["curvature"] * (1 + 1e-6)
+    with pytest.raises(AssertionError):
+        _assert_matches_golden(shifted, golden)
+
+    relabelled = golden.copy()
+    relabelled.loc[relabelled.index[0], "cluster"] = relabelled["cluster"].iloc[0] + 1
+    with pytest.raises(AssertionError):
+        _assert_matches_golden(relabelled, golden)
+
+    missing = golden.copy()
+    row = missing["curvature"].first_valid_index()
+    missing.loc[row, "curvature"] = np.nan
+    with pytest.raises(AssertionError):
+        _assert_matches_golden(missing, golden)

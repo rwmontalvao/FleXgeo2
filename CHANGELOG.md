@@ -198,8 +198,8 @@ model numbers, so results and scripts written for it need updating: see
   - `run.json` now also records the scikit-learn version (the AMI comes from it), next
     to SciPy's.
   - New module `flexgeo2.coupling`, `ClusteringService.couple_residues`,
-    `ResidueCouplingResult` in `AnalysisResult.coupling`, and
-    `AnalysisResult.plot_coupling()`.
+    `ResidueCouplingResult` in `AnalysisResult.coupling` (exported from `flexgeo2`, like
+    the other result types), and `AnalysisResult.plot_coupling()`.
   - New fixtures `tests/data/two_switch_independent.pdb` and `two_switch_coupled.pdb`
     (switches at residues 8 and 22, 100 models): independent switches are not coupled
     and form no module; coupled switches (residue 22 copies residue 8 in 90% of models)

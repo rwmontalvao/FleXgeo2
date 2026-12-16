@@ -38,3 +38,24 @@ def test_importing_flexgeo2_does_not_import_pandas() -> None:
     )
 
     assert completed.stdout.strip() == "False"
+
+
+def test_every_result_type_is_exported_from_the_package() -> None:
+    import dataclasses
+
+    import flexgeo2
+    import flexgeo2.models as models
+
+    result_types = [
+        name
+        for name, obj in vars(models).items()
+        if isinstance(obj, type)
+        and dataclasses.is_dataclass(obj)
+        and obj.__module__ == models.__name__
+        and name.endswith("Result")
+    ]
+    assert "ResidueCouplingResult" in result_types
+    missing = [name for name in result_types if name not in flexgeo2.__all__]
+    assert missing == []
+    for name in result_types:
+        assert getattr(flexgeo2, name) is getattr(models, name)
